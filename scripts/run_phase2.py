@@ -12,13 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.verify_train_window import _fetch_or_load_10y_data
 from src.swing.config import load_config
 from src.swing.data.storage import cache_exists, load_dataframe
 from src.swing.data.yfinance_provider import YFinanceMarketDataProvider
 from src.swing.env import load_dotenv_file
 from src.swing.notify.chart import render_3month_candlestick_chart
 from src.swing.notify.discord import send_discord_candidate
+from src.swing.paper_trade.updater import load_cached_10y_data
 from src.swing.pipeline.daily_candidates import extract_daily_candidates
 from src.swing.veto.llm_veto import evaluate_candidate_veto
 from src.swing.veto.news_fetcher import fetch_company_intel, fetch_jpx_upcoming_earnings_map
@@ -44,7 +44,7 @@ def main() -> None:
     cfg = load_config(args.config)
 
     # Load 10-year cached OHLCV & benchmarks + JPX stock master
-    ohlcv_10y, bench_10y, hist_earnings = _fetch_or_load_10y_data(cfg, force_refresh=False)
+    ohlcv_10y, bench_10y, hist_earnings = load_cached_10y_data(cfg)
     base_provider = YFinanceMarketDataProvider(cfg.data)
     jpx_master = (
         load_dataframe(base_provider.jpx_cache_path)

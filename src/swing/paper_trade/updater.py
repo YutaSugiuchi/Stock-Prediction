@@ -20,6 +20,34 @@ from src.swing.data.yfinance_provider import (
 logger = logging.getLogger(__name__)
 
 
+def load_cached_10y_data(cfg: AppConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Load locally cached 10-year OHLCV, aligned benchmarks, and earnings dates
+    without importing any PyTorch / backtest scripts.
+    """
+    base_provider = YFinanceMarketDataProvider(cfg.data)
+    ohlcv_10y_path = Path(cfg.data.raw_dir) / "ohlcv_10y.parquet"
+    bench_10y_path = Path(cfg.data.raw_dir) / "benchmarks_raw_10y.parquet"
+
+    if not cache_exists(ohlcv_10y_path) or not cache_exists(bench_10y_path):
+        return update_incremental_market_data(cfg, bootstrap_if_missing=True)
+
+    ohlcv = load_dataframe(ohlcv_10y_path)
+    ohlcv["date"] = pd.to_datetime(ohlcv["date"]).dt.tz_localize(None).dt.normalize()
+    raw_bench = load_dataframe(bench_10y_path)
+    trading_dates = ohlcv["date"].drop_duplicates().sort_values()
+    aligned_bench = align_benchmarks_to_jp_calendar(
+        raw_series={c: raw_bench[c].dropna() for c in raw_bench.columns},
+        jp_trading_dates=trading_dates,
+        us_shifted_keys=cfg.data.us_shifted_benchmarks,
+    )
+    earnings = (
+        load_dataframe(base_provider.earnings_cache_path)
+        if cache_exists(base_provider.earnings_cache_path)
+        else pd.DataFrame(columns=["code", "earnings_date", "source"])
+    )
+    return ohlcv, aligned_bench, earnings
+
+
 def update_incremental_market_data(
     cfg: AppConfig,
     *,
