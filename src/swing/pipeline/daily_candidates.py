@@ -12,7 +12,7 @@ from src.swing.backtest.simulator import _compute_stop_and_target
 from src.swing.backtest.threshold import apply_causal_rolling_quantile_threshold
 from src.swing.config import AppConfig
 from src.swing.data.earnings import apply_earnings_and_volatility_filter
-from src.swing.data.storage import cache_exists, load_dataframe
+from src.swing.data.storage import cache_exists, load_dataframe, save_dataframe
 from src.swing.data.universe import apply_point_in_time_universe
 from src.swing.features.builder import build_features_and_targets, get_feature_columns
 from src.swing.models.lgbm_model import GlobalLGBMModel
@@ -160,19 +160,88 @@ def extract_daily_candidates(
     today_panel = panel_upto[panel_upto["date"] == target_date].copy()
     today_scores = model.predict_scores(today_panel, feat_cols)
 
-    # Assemble recent 60-day score history for causal rolling threshold
-    if cache_exists(decay_cache):
-        hist_oos = load_dataframe(decay_cache)
-        hist_oos["date"] = pd.to_datetime(hist_oos["date"]).dt.tz_localize(None).dt.normalize()
-        hist_sub = hist_oos[
-            (hist_oos["date"] >= score_window_start) & (hist_oos["date"] < target_date)
-        ][["date", "code", "score"]].copy()
-        if hist_sub["date"].nunique() >= 20:
-            recent_scores = pd.concat([hist_sub, today_scores], ignore_index=True)
-        else:
-            recent_scores = model.predict_scores(recent_panel, feat_cols)
+    # Assemble strictly Out-Of-Sample recent 60-day score history for causal rolling threshold.
+    # Never score the past 59 days in-sample with the live model, as in-sample scores are
+    # systematically inflated and would distort the dynamic quantile threshold upward.
+    live_oos_cache = Path(cfg.data.processed_dir) / "live_oos_score_history.parquet"
+    decay_cache = Path(cfg.data.processed_dir) / "oos_lgbm_10d_reg_C_10y_decay_913d.parquet"
+
+    hist_frames: list[pd.DataFrame] = []
+    for cache_p in (live_oos_cache, decay_cache):
+        if cache_exists(cache_p):
+            loaded = load_dataframe(cache_p)
+            loaded["date"] = pd.to_datetime(loaded["date"]).dt.tz_localize(None).dt.normalize()
+            sub = loaded[
+                (loaded["date"] >= score_window_start) & (loaded["date"] < target_date)
+            ][["date", "code", "score"]].copy()
+            if len(sub) > 0:
+                hist_frames.append(sub)
+
+    if hist_frames:
+        hist_sub = pd.concat(hist_frames, ignore_index=True).drop_duplicates(subset=["date", "code"], keep="first")
     else:
-        recent_scores = model.predict_scores(recent_panel, feat_cols)
+        hist_sub = pd.DataFrame({"date": pd.Series(dtype="datetime64[ns]"), "code": pd.Series(dtype=str), "score": pd.Series(dtype=float)})
+
+    expected_hist_dates = [
+        pd.Timestamp(d) for d in dates_upto if score_window_start <= pd.Timestamp(d) < target_date
+    ]
+    existing_hist_dates = set(pd.to_datetime(hist_sub["date"]).unique()) if len(hist_sub) > 0 else set()
+    missing_hist_dates = sorted(set(expected_hist_dates) - existing_hist_dates)
+
+    if missing_hist_dates:
+        # Train a strictly causal OOS bootstrap model BEFORE the earliest missing history date
+        earliest_missing = missing_hist_dates[0]
+        earliest_idx = int(np.searchsorted(dates_upto, np.datetime64(earliest_missing)))
+        hist_train_end_idx = earliest_idx - cfg.walk_forward.purge_days - 1
+        if hist_train_end_idx >= 120:
+            hist_cutoff = pd.Timestamp(dates_upto[hist_train_end_idx])
+            hist_train_df = panel_upto[panel_upto["date"] <= hist_cutoff].copy()
+            hist_model = GlobalLGBMModel(
+                params=dict(cfg.models.get("lgbm", {})),
+                task_type="regression" if cfg.target.mode == "excess_return_reg" else "classification",
+                purge_days=cfg.walk_forward.purge_days,
+            )
+            logger.info(
+                "Bootstrapping strictly OOS threshold history (%d missing days) with model trained up to %s",
+                len(missing_hist_dates),
+                hist_cutoff.strftime("%Y-%m-%d"),
+            )
+            hist_model.fit(hist_train_df, feat_cols, target_col="target")
+            missing_panel = recent_panel[recent_panel["date"].isin(set(missing_hist_dates))].copy()
+            boot_scores = hist_model.predict_scores(missing_panel, feat_cols)
+            parts = [df_p for df_p in (hist_sub, boot_scores) if len(df_p) > 0]
+            hist_sub = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["date", "code"], keep="last")
+        else:
+            logger.warning("Insufficient pre-window history for OOS bootstrap; falling back to live model scores.")
+            hist_sub = model.predict_scores(recent_panel[recent_panel["date"] < target_date], feat_cols)
+
+    score_parts = [df_p for df_p in (hist_sub, today_scores) if len(df_p) > 0]
+    recent_scores = (
+        pd.concat(score_parts, ignore_index=True)
+        .drop_duplicates(subset=["date", "code"], keep="last")
+        .sort_values(["date", "code"])
+        .reset_index(drop=True)
+    )
+    recent_scores["date"] = pd.to_datetime(recent_scores["date"]).dt.tz_localize(None).dt.normalize().astype(recent_panel["date"].dtype)
+
+    # Persist growing live OOS score history so future runs (including GitHub Actions cache)
+    # reuse exact past OOS scores with zero extra training overhead.
+    try:
+        if cache_exists(live_oos_cache):
+            prev_live = load_dataframe(live_oos_cache)
+            prev_live["date"] = pd.to_datetime(prev_live["date"]).dt.tz_localize(None).dt.normalize()
+            to_store = (
+                pd.concat([prev_live[["date", "code", "score"]], recent_scores], ignore_index=True)
+                .drop_duplicates(subset=["date", "code"], keep="last")
+            )
+        else:
+            to_store = recent_scores.copy()
+        # Keep recent 120 trading days to keep cache tiny (~1MB)
+        keep_dates = sorted(to_store["date"].unique())[-120:]
+        to_store = to_store[to_store["date"].isin(set(keep_dates))].reset_index(drop=True)
+        save_dataframe(to_store, live_oos_cache, index=False)
+    except Exception as exc:
+        logger.debug("Could not persist live_oos_score_history cache: %s", exc)
 
     # Apply overheat & Nikkei crash regime filter (causal)
     if cfg.overheat_filter.enabled:
