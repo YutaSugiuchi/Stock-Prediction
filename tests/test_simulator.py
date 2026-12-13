@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import math
+
+import pandas as pd
+import pytest
+
+from src.swing.backtest.metrics import compute_backtest_metrics, evaluate_acceptance
+from src.swing.backtest.simulator import run_portfolio_simulation
+from src.swing.config import AcceptanceCriteriaConfig, PortfolioConfig
+from src.swing.data.sanitizer import sanitize_ohlcv
+
+
+def test_next_day_open_execution_and_round_trip_cost() -> None:
+    """Signal at close of day 0 MUST execute at day 1's OPEN (not day 0's close)
+    with >= 0.3% round-trip slippage/cost applied adversely.
+    """
+    dates = pd.bdate_range("2025-01-06", periods=5)
+    market = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "7203", "open": 1000, "high": 1010, "low": 990, "close": 1000, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[1], "code": "7203", "open": 1050, "high": 1060, "low": 1040, "close": 1055, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[2], "code": "7203", "open": 1055, "high": 1070, "low": 1045, "close": 1060, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[3], "code": "7203", "open": 1060, "high": 1070, "low": 1050, "close": 1065, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[4], "code": "7203", "open": 1065, "high": 1075, "low": 1055, "close": 1070, "in_universe": True, "entry_allowed_by_event": True},
+        ]
+    )
+    signals = pd.DataFrame([{"date": dates[0], "code": "7203", "score": 0.90}])
+
+    cfg = PortfolioConfig(
+        initial_capital_jpy=500_000.0,
+        max_positions=3,
+        max_position_pct=0.32,
+        lot_size=1,
+        round_trip_cost_pct=0.004,  # 0.2% each way
+        stop_loss_mode="fixed_pct",
+        stop_loss_pct=0.08,
+        take_profit_pct=0.20,
+        max_holding_days=3,
+        min_score_threshold=0.50,
+    )
+    sim = run_portfolio_simulation(market, signals, cfg)
+    assert len(sim.trades) == 1
+    tr = sim.trades.iloc[0]
+
+    # Executed at day 1 open (1050), NOT day 0 close (1000)
+    assert tr["signal_date"] == dates[0]
+    assert tr["entry_date"] == dates[1]
+    assert tr["entry_price"] == pytest.approx(1050.0 * 1.002)
+
+    # S-kabu 1-share unit, capped at 32% of 500,000 = 160,000 JPY
+    expected_shares = math.floor(160_000.0 / (1050.0 * 1.002))
+    assert tr["shares"] == expected_shares
+    assert tr["gross_entry_value"] <= 500_000.0 * 0.32 + 1e-6
+
+    # Time-stop on 3rd holding day (dates[3], close=1065) with adverse 0.2% exit cost
+    assert tr["exit_date"] == dates[3]
+    assert tr["exit_reason"] == "time_stop"
+    assert tr["exit_price"] == pytest.approx(1065.0 * 0.998)
+
+
+def test_intraday_low_stop_loss_and_conservative_same_bar_tiebreak() -> None:
+    """Stop loss triggers on intraday low even if close recovers; if both stop and
+    take-profit are touched in the same bar, stop-loss wins conservatively.
+    """
+    dates = pd.bdate_range("2025-02-03", periods=4)
+    market = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "6758", "open": 2000, "high": 2010, "low": 1990, "close": 2000, "in_universe": True, "entry_allowed_by_event": True},
+            # Entry at open=2000 -> exec_entry = 2000 * 1.0015 = 2003 -> stop = 2003 * 0.92 = 1842.76
+            {"date": dates[1], "code": "6758", "open": 2000, "high": 2020, "low": 1980, "close": 2010, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 2: intraday low hits 1800 (< 1842.76) AND high hits 2300 (> TP 2243.36) AND close recovers to 2100
+            {"date": dates[2], "code": "6758", "open": 1950, "high": 2300, "low": 1800, "close": 2100, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[3], "code": "6758", "open": 2100, "high": 2150, "low": 2090, "close": 2120, "in_universe": True, "entry_allowed_by_event": True},
+        ]
+    )
+    signals = pd.DataFrame([{"date": dates[0], "code": "6758", "score": 0.85}])
+    cfg = PortfolioConfig(
+        initial_capital_jpy=300_000.0,  # Verify configurable capital (300k JPY)
+        max_positions=3,
+        max_position_pct=0.33,
+        round_trip_cost_pct=0.003,
+        stop_loss_mode="fixed_pct",
+        stop_loss_pct=0.08,
+        take_profit_pct=0.12,
+        max_holding_days=10,
+        min_score_threshold=0.50,
+    )
+    sim = run_portfolio_simulation(market, signals, cfg)
+    assert len(sim.trades) == 1
+    tr = sim.trades.iloc[0]
+    assert tr["exit_date"] == dates[2]
+    assert tr["exit_reason"] == "stop_loss"
+    expected_stop = 2000.0 * 1.0015 * 0.92
+    assert tr["exit_price"] == pytest.approx(expected_stop * (1.0 - 0.0015))
+
+
+def test_gap_down_through_stop_fills_at_open() -> None:
+    """If the next morning opens BELOW stop-loss, fill must be at the worse open price."""
+    dates = pd.bdate_range("2025-03-03", periods=3)
+    market = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "9984", "open": 5000, "high": 5050, "low": 4950, "close": 5000, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[1], "code": "9984", "open": 5000, "high": 5050, "low": 4950, "close": 5010, "in_universe": True, "entry_allowed_by_event": True},
+            # Gap down to 4000 (far below -8% stop ~4607)
+            {"date": dates[2], "code": "9984", "open": 4000, "high": 4100, "low": 3950, "close": 4050, "in_universe": True, "entry_allowed_by_event": True},
+        ]
+    )
+    signals = pd.DataFrame([{"date": dates[0], "code": "9984", "score": 0.95}])
+    cfg = PortfolioConfig(initial_capital_jpy=500_000.0, stop_loss_pct=0.08, round_trip_cost_pct=0.003)
+    sim = run_portfolio_simulation(market, signals, cfg)
+    tr = sim.trades.iloc[0]
+    assert tr["exit_reason"] == "stop_loss_gap"
+    assert tr["exit_price"] == pytest.approx(4000.0 * (1.0 - 0.0015))
+
+
+def test_max_3_positions_and_pit_gating() -> None:
+    """Simultaneous holdings never exceed 3 and non-universe / event-blocked stocks are skipped."""
+    dates = pd.bdate_range("2025-04-01", periods=4)
+    rows = []
+    for code_i in range(5):
+        code = f"{2000 + code_i}"
+        for dt in dates:
+            rows.append(
+                {
+                    "date": dt,
+                    "code": code,
+                    "open": 1000.0,
+                    "high": 1020.0,
+                    "low": 990.0,
+                    "close": 1010.0,
+                    # Code 2000 is blocked by earnings/vol filter; code 2001 is out of universe
+                    "in_universe": code != "2001",
+                    "entry_allowed_by_event": code != "2000",
+                }
+            )
+    market = pd.DataFrame(rows)
+    signals = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "2000", "score": 0.99},  # event-blocked -> skip
+            {"date": dates[0], "code": "2001", "score": 0.98},  # out-of-universe -> skip
+            {"date": dates[0], "code": "2002", "score": 0.95},
+            {"date": dates[0], "code": "2003", "score": 0.94},
+            {"date": dates[0], "code": "2004", "score": 0.93},
+        ]
+    )
+    cfg = PortfolioConfig(max_positions=3, max_position_pct=0.32, min_score_threshold=0.50)
+    sim = run_portfolio_simulation(market, signals, cfg)
+    traded_codes = set(sim.trades["code"].unique())
+    assert "2000" not in traded_codes
+    assert "2001" not in traded_codes
+    assert traded_codes == {"2002", "2003", "2004"}
+    assert sim.equity_curve["n_positions"].max() <= 3
+
+
+def test_sanitizer_drops_corrupt_splits_and_bad_ticks() -> None:
+    dates = pd.bdate_range("2024-01-04", periods=70)
+    rows = [
+        {"date": d, "code": "8306", "open": 1000.0, "high": 1010.0, "low": 990.0, "close": 1000.0, "volume": 100_000}
+        for d in dates
+    ]
+    df = pd.DataFrame(rows)
+    # Inject bad tick: unadjusted 1-to-2 split drop (-50% in one day) and negative price
+    df.loc[20, ["open", "high", "low", "close"]] = [500.0, 510.0, 490.0, 500.0]
+    df.loc[30, "close"] = -10.0
+    clean = sanitize_ohlcv(df, max_abs_daily_return=0.35, min_valid_history_days=60)
+    assert dates[20] not in set(clean["date"])
+    assert dates[30] not in set(clean["date"])
+    assert (clean["close"] > 0).all()
+
+
+def test_acceptance_criteria_enforces_all_four_rules() -> None:
+    dates = pd.bdate_range("2025-01-06", periods=5)
+    market = pd.DataFrame(
+        [
+            {"date": d, "code": "7203", "open": 1000, "high": 1050, "low": 990, "close": 1040, "in_universe": True, "entry_allowed_by_event": True}
+            for d in dates
+        ]
+    )
+    signals = pd.DataFrame([{"date": dates[0], "code": "7203", "score": 0.9}])
+    sim = run_portfolio_simulation(market, signals, PortfolioConfig(max_holding_days=2))
+    metrics = compute_backtest_metrics(sim)
+    decision = evaluate_acceptance(metrics, AcceptanceCriteriaConfig(min_trades=30))
+    # Only 1 trade -> must be rejected even if profitable
+    assert not decision.accepted
+    assert any("Total trades" in r for r in decision.reasons)
+
+
+def test_trailing_stop_activates_causally_next_day_and_locks_profit() -> None:
+    """Trailing stop MUST only update end-of-day for the NEXT bar (no same-bar
+    high->low order leakage), lock at least breakeven, and let winners run past +15%.
+    """
+    dates = pd.bdate_range("2025-07-01", periods=6)
+    market = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "5803", "open": 1000, "high": 1010, "low": 990, "close": 1000, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 1 entry at open=1000 (exec ~1001.5); surges to high=1200 (+20%) and low=1020 on same bar.
+            # Same-bar low (1020) must NOT be stopped by a trailing stop raised from Day 1's own high (1200*0.94=1128)!
+            {"date": dates[1], "code": "5803", "open": 1000, "high": 1200, "low": 1020, "close": 1180, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 2: trailing stop is now active at 1200 * 0.94 = 1128. Price climbs further to 1300!
+            {"date": dates[2], "code": "5803", "open": 1180, "high": 1300, "low": 1150, "close": 1280, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 3: trailing stop raised to 1300 * 0.94 = 1222. Intraday low dips to 1200 -> fills at 1222!
+            {"date": dates[3], "code": "5803", "open": 1270, "high": 1280, "low": 1200, "close": 1210, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[4], "code": "5803", "open": 1210, "high": 1220, "low": 1190, "close": 1200, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[5], "code": "5803", "open": 1200, "high": 1210, "low": 1180, "close": 1190, "in_universe": True, "entry_allowed_by_event": True},
+        ]
+    )
+    signals = pd.DataFrame([{"date": dates[0], "code": "5803", "score": 0.90}])
+    cfg = PortfolioConfig(
+        initial_capital_jpy=500_000.0,
+        round_trip_cost_pct=0.003,
+        stop_loss_mode="fixed_pct",
+        stop_loss_pct=0.08,
+        take_profit_pct=None,  # Uncapped winner with trailing stop
+        enable_trailing_stop=True,
+        trailing_activation_pct=0.08,
+        trailing_stop_pct=0.06,
+        max_holding_days=15,
+        min_score_threshold=0.50,
+    )
+    sim = run_portfolio_simulation(market, signals, cfg)
+    assert len(sim.trades) == 1
+    tr = sim.trades.iloc[0]
+    assert tr["entry_date"] == dates[1]
+    assert tr["exit_date"] == dates[3]
+    assert tr["exit_reason"] == "trailing_stop"
+    assert tr["exit_price"] == pytest.approx(1300.0 * 0.94 * (1.0 - 0.0015))
+    assert tr["pnl_pct"] > 0.20  # Captured > +20% runner beyond old +15% cap
+

@@ -1,0 +1,67 @@
+name: JP Swing AI - Intraday Risk & Gap Alerts (09:25 / 15:00 JST)
+
+on:
+  schedule:
+    # Mon-Fri 09:25 JST (00:25 UTC): Morning open gap & stop-loss alert
+    - cron: "25 0 * * 1-5"
+    # Mon-Fri 15:00 JST (06:00 UTC): Pre-close stop-loss & sharp-move alert
+    - cron: "0 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Alert mode (morning or pre_close)"
+        required: true
+        default: "morning"
+        type: choice
+        options:
+          - morning
+          - pre_close
+      always_notify:
+        description: "Send Discord notification even if no urgent alerts"
+        required: false
+        default: true
+        type: boolean
+      ignore_holiday_check:
+        description: "Run even on weekends/holidays (for manual testing)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  intraday-monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements-actions.txt"
+
+      - name: Install lightweight dependencies
+        run: pip install -r requirements-actions.txt
+
+      - name: Run intraday monitor
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.mode }}"
+            EXTRA=""
+            if [ "${{ inputs.always_notify }}" = "true" ]; then EXTRA="$EXTRA --always-notify"; fi
+            if [ "${{ inputs.ignore_holiday_check }}" = "true" ]; then EXTRA="$EXTRA --ignore-holiday-check"; fi
+          else
+            if [ "${{ github.event.schedule }}" = "25 0 * * 1-5" ]; then
+              MODE="morning"
+              EXTRA=""
+            else
+              MODE="pre_close"
+              EXTRA="--always-notify"
+            fi
+          fi
+          python scripts/run_intraday_alert.py --mode "$MODE" $EXTRA

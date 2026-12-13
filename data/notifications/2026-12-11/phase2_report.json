@@ -1,0 +1,193 @@
+{
+  "meta": {
+    "signal_date": "2026-12-11",
+    "universe_count": 350,
+    "eligible_count": 311,
+    "passed_count": 2,
+    "dynamic_threshold": 0.5022532709930337,
+    "selection_mode": "strict_threshold"
+  },
+  "passed": [
+    {
+      "candidate": {
+        "signal_date": "2026-12-11",
+        "code": "6407",
+        "name": "ＣＫＤ",
+        "sector33": "機械",
+        "score": 0.5037036025963255,
+        "dynamic_threshold": 0.5022532709930337,
+        "passed_threshold": true,
+        "latest_close": 3884.0,
+        "recommended_entry_price": 3884.0,
+        "stop_loss_price": 3578.6,
+        "stop_loss_pct_from_entry": -8.0,
+        "trailing_activation_price": 4201.0,
+        "recommended_shares": 38,
+        "estimated_budget_jpy": 147813.0,
+        "atr_14": 288.2,
+        "atr_pct_14": 7.42,
+        "ret_5d_pct": -5.18,
+        "ret_20d_pct": -5.31,
+        "sma_dev_20_pct": -2.72,
+        "rsi_14": 56.4,
+        "avg_turnover_20d_jpy": 4922382755.0,
+        "nikkei_sma_dev_20_pct": -2.88
+      },
+      "intel": {
+        "code": "6407",
+        "name": "ＣＫＤ",
+        "as_of_date": "2026-12-11",
+        "upcoming_earnings_date": "2027-02-12",
+        "business_days_to_earnings": 45,
+        "disclosures": [],
+        "news": [
+          {
+            "published_at": "2026-12-01 12:02",
+            "title": "【アナリスト評価】ＣＫＤ、レーティング強気を継続、目標株価7,210円に引下げ（欧州系大手証券）(アイフィス株予報) - Yahoo!ファイナンス",
+            "url": "https://news.google.com/rss/articles/CBMihwFBVV95cUxOdTU0VjliUHpVOVNqVHdBd0hjeFBSVjVYcnktR2YzQ0M5QXpGUlJsc0gtVXFOR3BNZ1RLeUVDSkYtS0F5ajlWVTZid0xUY3oxaFJaUzZPeXctQk1zMm80cXcwQldvaFA2andmdUpfaTRhYVFNNm8yRmZyWGxZdmMtWXc3d0g1V1U?oc=5",
+            "source": "Yahoo!ファイナンス"
+          },
+          {
+            "published_at": "2026-12-01 13:46",
+            "title": "【アナリスト予想】ＣＫＤ、27年3月期経常予想。対前週5.2%上昇。(アイフィス株予報) - Yahoo!ファイナンス",
+            "url": "https://news.google.com/rss/articles/CBMihwFBVV95cUxORjlDT2tYREtYY3JDZC16cThEWWNfQWxKZXp1YkYzN1AyUHpuejF0R045djBfLS1DZ08zek81TnQ3UnFmekZCTWNJbXZmdERDb09LN2hDdS0wUGVxcGtzbnY3RFotQVVCMk9Hak9oTEV3SGQ3OXhhSEROa2FUZ1RvRVhuQzlDSm8?oc=5",
+            "source": "Yahoo!ファイナンス"
+          }
+        ],
+        "warnings": []
+      },
+      "veto_decision": {
+        "code": "6407",
+        "name": "ＣＫＤ",
+        "signal_date": "2026-12-11",
+        "veto": false,
+        "veto_category": "none",
+        "veto_reason": "",
+        "material_summary": "直近関連ニュース: 【アナリスト評価】ＣＫＤ、レーティング強気を継続、目標株価7,210円に引下げ（欧州系大手証券）(アイフィス株予報) - Yahoo!ファイナンス / 【アナリスト予想】ＣＫＤ、27年3月期経常予想。対前週5.2%上昇。(アイフィス株予報) - Yahoo!ファイナンス",
+        "overheat_check": {
+          "is_overheated": false,
+          "comment": "過度な急騰過熱は見られず落ち着いた水準（5日騰落率 -5.2%、20日乖離 -2.7%、RSI 56.4）。"
+        },
+        "confidence": "low",
+        "rule_veto_triggered": false,
+        "rule_veto_matches": [],
+        "provider_used": "rule_only"
+      },
+      "chart_path": "data\\notifications\\2026-12-11\\chart_6407_2026-12-11.png",
+      "discord": {
+        "sent": false,
+        "mode": "dry_run",
+        "code": "6407"
+      }
+    },
+    {
+      "candidate": {
+        "signal_date": "2026-12-11",
+        "code": "7729",
+        "name": "東京精密",
+        "sector33": "精密機器",
+        "score": 0.5037036025963255,
+        "dynamic_threshold": 0.5022532709930337,
+        "passed_threshold": true,
+        "latest_close": 12000.0,
+        "recommended_entry_price": 12000.0,
+        "stop_loss_price": 11056.6,
+        "stop_loss_pct_from_entry": -8.0,
+        "trailing_activation_price": 12979.4,
+        "recommended_shares": 12,
+        "estimated_budget_jpy": 144216.0,
+        "atr_14": 927.5,
+        "atr_pct_14": 7.73,
+        "ret_5d_pct": -4.0,
+        "ret_20d_pct": -9.71,
+        "sma_dev_20_pct": -1.78,
+        "rsi_14": 55.5,
+        "avg_turnover_20d_jpy": 5861254400.0,
+        "nikkei_sma_dev_20_pct": -2.88
+      },
+      "intel": {
+        "code": "7729",
+        "name": "東京精密",
+        "as_of_date": "2026-12-11",
+        "upcoming_earnings_date": "2027-02-04",
+        "business_days_to_earnings": 39,
+        "disclosures": [],
+        "news": [
+          {
+            "published_at": "2026-12-03 02:47",
+            "title": "個別株戦略（後場）売り手不在の様相が強まる／東京精密、伊藤園に注目 - TradingView",
+            "url": "https://news.google.com/rss/articles/CBMib0FVX3lxTE5lUXNrRUhfeVJ6SzNtZUZJMG5VRG1DVVNKOWF6R19oeWtWb3dlV0o1c3RUTml3VzdlVzdVem5JLW41UnBpd0VlN2FRdlQtUllxQW1jbWFsT0F5WmdrM0xrSGZaa1hqeEhwbzFuM0poNA?oc=5",
+            "source": "TradingView"
+          },
+          {
+            "published_at": "2026-12-04 01:57",
+            "title": "東京精密－SMBC日興が目標株価引き下げ 高水準の受注を高収益化につなげられるか〔DZH 個別株情報〕(時事通信) - Yahoo!ファイナンス",
+            "url": "https://news.google.com/rss/articles/CBMihwFBVV95cUxPUjdUTXZZTXY2U0NXTER2bmtZdkNRc2oyQVlDZWt5UENlSkE2ZkoxQUNZcVJ4NFJlN2Z2RnprNXUwRHNBZ2R0MUFVUjYwem1kRWFJd1VaYjdxY3hXTHF0ci1iMmw3MXpHNk5ERHd4VzNqT1JmM3RfS21vVWdGbC0xZ1h4OWpEdFU?oc=5",
+            "source": "Yahoo!ファイナンス"
+          },
+          {
+            "published_at": "2026-12-03 02:47",
+            "title": "個別株戦略（後場）売り手不在の様相が強まる／東京精密、伊藤園に注目 - TradingView",
+            "url": "https://news.google.com/rss/articles/CBMib0FVX3lxTE1la1J3UHVIRUxFLWwxRWltVkNMUUkwQ1JobzBzT3BjLVFtYjVoajRrSjlfbi00QlJHMkZwcjJHbEVoVFMyb2R5UzVvQ1VLSnJfWWYwdGFKTGc2bUpJdmdGU1AzbFl3T1BoMmgyUTFEdw?oc=5",
+            "source": "TradingView"
+          },
+          {
+            "published_at": "2026-12-03 02:47",
+            "title": "個別株戦略（後場）売り手不在の様相が強まる／東京精密、伊藤園に注目 - TradingView",
+            "url": "https://news.google.com/rss/articles/CBMicEFVX3lxTE5TN0xxMDZyN2R4SVdfNjNiM3BNbWpYb095OUhGLW1HN1hsNDVqUkdqUWEtT2pwWlcwWTV3NFZpc1VBVng5LVpKLU5mTWJlNnFTTkp1dks3MHdwZXRkdnFQN0xSSTMxUmRQT0VQdzRxWFI?oc=5",
+            "source": "TradingView"
+          },
+          {
+            "published_at": "2026-12-03 10:00",
+            "title": "【アナリスト評価】東京精密、レーティング中立を据置き、目標株価14,000円に引下げ（日系大手証券）(アイフィス株予報) - Yahoo!ファイナンス",
+            "url": "https://news.google.com/rss/articles/CBMihwFBVV95cUxPZmZyRnZYRGxhb29rYkJmNDJnYnFwcE1oaWpybk4tOEx3enQyZzBwaENaODJOcUVIQ3ZCVVRKNllJYWtPN3hOZjByUEJNVWFhZmNRcHdyTFRNazZxOHV1dlN0UDF5WTBhckVOcGM4UmVad2lnVVBjTFF0ZjJPVHA4Q09SUy1oc3c?oc=5",
+            "source": "Yahoo!ファイナンス"
+          },
+          {
+            "published_at": "2026-12-03 08:00",
+            "title": "【アナリスト予想】東京精密、27年3月期経常予想。対前週0.1%上昇。(アイフィス株予報) - Yahoo!ファイナンス",
+            "url": "https://news.google.com/rss/articles/CBMihwFBVV95cUxQRk1WLXFsMEdic1VpaTJZdmphSlY1RlZCbnZab3lmNlNWazByLUh1ZU8zT1p0bG9kaXZPWG93TFBxUEVWa2l3YXAwY28tbE9XOERKX1dSalVib1RKanlqSjJYS3A4YWlURjlvMm1wU1JWZEV2MGFOR3JsSE5ZT0lvNTJvM3ZRaGs?oc=5",
+            "source": "Yahoo!ファイナンス"
+          },
+          {
+            "published_at": "2026-12-04 01:33",
+            "title": "東京精密－ＳＭＢＣ日興が目標株価引き下げ 高水準の受注を高収益化につなげられるか - TradingView",
+            "url": "https://news.google.com/rss/articles/CBMicEFVX3lxTE9tVlJTdEZTVzBfSVN0Xzl0U3dVRTRBWnhqZkRHMTZaNlpVY0Zoa2NBcHJaUmFxSWxMV1g0NTdabld1YnVGUEI3bGVFYmFfcGhZaFMyQ2tKQzF4UVRDUWtwdi16VmMzWERLeUkzNHNRNEY?oc=5",
+            "source": "TradingView"
+          },
+          {
+            "published_at": "2026-12-07 04:56",
+            "title": "株式会社みずほ銀行とみずほ証券 株式会社他2者が（株）東京精密＜7729＞株式の変更報告書を提出（保有減少） - Excite エキサイト",
+            "url": "https://news.google.com/rss/articles/CBMiakFVX3lxTE1NYUUzbmFDVDhYaWcwNjJ6WW9ETzFTRV9BbHRDZWVUWTREYkNsdEZkRThjUlBRYkpsdEx4bjFCQ3Y0UGJzc1NrM1Y5OUZ4aXc4WjUxby1jcnlwaFAtbXBpQXJzMjFxZFdEX2c?oc=5",
+            "source": "Excite エキサイト"
+          }
+        ],
+        "warnings": []
+      },
+      "veto_decision": {
+        "code": "7729",
+        "name": "東京精密",
+        "signal_date": "2026-12-11",
+        "veto": false,
+        "veto_category": "none",
+        "veto_reason": "",
+        "material_summary": "直近関連ニュース: 個別株戦略（後場）売り手不在の様相が強まる／東京精密、伊藤園に注目 - TradingView / 東京精密－SMBC日興が目標株価引き下げ 高水準の受注を高収益化につなげられるか〔DZH 個別株情報〕(時事通信) - Yahoo!ファイナンス",
+        "overheat_check": {
+          "is_overheated": false,
+          "comment": "過度な急騰過熱は見られず落ち着いた水準（5日騰落率 -4.0%、20日乖離 -1.8%、RSI 55.5）。"
+        },
+        "confidence": "low",
+        "rule_veto_triggered": false,
+        "rule_veto_matches": [],
+        "provider_used": "rule_only"
+      },
+      "chart_path": "data\\notifications\\2026-12-11\\chart_7729_2026-12-11.png",
+      "discord": {
+        "sent": false,
+        "mode": "dry_run",
+        "code": "7729"
+      }
+    }
+  ],
+  "vetoed": []
+}
