@@ -1,9 +1,8 @@
 name: JP Swing AI - Daily Close Paper Trade & Veto Notify (15:50 JST)
 
 on:
-  schedule:
-    # Mon-Fri 15:50 JST (06:50 UTC) — Weekends excluded; JP holidays skipped in Python
-    - cron: "50 6 * * 1-5"
+  # Triggered precisely via external timer (cron-job.org) using workflow_dispatch API.
+  # GitHub native schedule is disabled to prevent duplicate notifications & queue delays.
   workflow_dispatch:
     inputs:
       dry_run:

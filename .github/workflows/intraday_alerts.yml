@@ -1,11 +1,8 @@
 name: JP Swing AI - Intraday Risk & Gap Alerts (09:25 / 15:00 JST)
 
 on:
-  schedule:
-    # Mon-Fri 09:25 JST (00:25 UTC): Morning open gap & stop-loss alert
-    - cron: "25 0 * * 1-5"
-    # Mon-Fri 15:00 JST (06:00 UTC): Pre-close stop-loss & sharp-move alert
-    - cron: "0 6 * * 1-5"
+  # Triggered precisely via external timer (cron-job.org) using workflow_dispatch API.
+  # GitHub native schedule is disabled to prevent duplicate notifications & queue delays.
   workflow_dispatch:
     inputs:
       mode:
@@ -19,12 +16,12 @@ on:
       always_notify:
         description: "Send Discord notification even if no urgent alerts"
         required: false
-        default: true
+        default: false
         type: boolean
       ignore_holiday_check:
         description: "Run even on weekends/holidays (for manual testing)"
         required: false
-        default: true
+        default: false
         type: boolean
 
 jobs:
