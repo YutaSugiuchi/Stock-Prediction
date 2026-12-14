@@ -199,6 +199,7 @@ def main() -> None:
                 summary=day_summary,
                 pending_next_day=pending_next,
                 max_holding_days=cfg.portfolio.max_holding_days,
+                scan_meta=meta,
                 dry_run=args.dry_run,
                 output_dir=export_dir / "reports",
             )

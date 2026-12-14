@@ -337,12 +337,42 @@ def extract_daily_candidates(
             )
         )
 
+    dyn_th_val = (
+        float(today_dyn["dynamic_threshold"].iloc[0])
+        if not today_dyn.empty
+        else cfg.dynamic_threshold.min_floor_score
+    )
+    top_ranked_preview: list[dict] = []
+    for row in eligible.head(3).itertuples(index=False):
+        sc = float(row.raw_score)
+        top_ranked_preview.append(
+            {
+                "code": str(row.code),
+                "name": str(getattr(row, "name", row.code) or row.code),
+                "sector33": str(getattr(row, "sector33", "-") or "-"),
+                "score": round(sc, 4),
+                "dynamic_threshold": round(dyn_th_val, 4),
+                "gap_to_threshold": round(sc - dyn_th_val, 4),
+                "passed": bool(row.passed_dynamic_threshold),
+                "latest_close": round(float(row.close), 1),
+            }
+        )
+
+    nikkei_dev = (
+        round(float(today_panel["nikkei_sma_dev_20"].dropna().iloc[0]) * 100.0, 2)
+        if "nikkei_sma_dev_20" in today_panel.columns and today_panel["nikkei_sma_dev_20"].notna().any()
+        else None
+    )
+
     meta = {
         "signal_date": target_date.strftime("%Y-%m-%d"),
         "universe_count": int(today_full["in_universe"].sum()),
         "eligible_count": int(len(eligible)),
         "passed_count": int(len(passed)),
-        "dynamic_threshold": float(today_dyn["dynamic_threshold"].iloc[0]) if not today_dyn.empty else cfg.dynamic_threshold.min_floor_score,
+        "dynamic_threshold": dyn_th_val,
+        "quantile": float(cfg.dynamic_threshold.quantile),
+        "nikkei_sma_dev_20_pct": nikkei_dev,
         "selection_mode": selection_mode,
+        "top_ranked_preview": top_ranked_preview,
     }
     return candidates, panel_upto, meta

@@ -147,5 +147,27 @@ def test_paper_account_gap_stop_loss_and_time_stop_and_3_position_cap(tmp_path: 
         assert reasons["1003"] == "time_stop"
         assert len(s2.open_positions) == 0
 
-        payload = build_daily_paper_report_payload(s2, pending_next_day=[])
+        payload = build_daily_paper_report_payload(
+            s2,
+            pending_next_day=[],
+            scan_meta={
+                "universe_count": 350,
+                "eligible_count": 310,
+                "dynamic_threshold": 0.5090,
+                "quantile": 0.995,
+                "nikkei_sma_dev_20_pct": -1.2,
+                "top_ranked_preview": [
+                    {
+                        "code": "6407",
+                        "name": "ＣＫＤ",
+                        "score": 0.5065,
+                        "gap_to_threshold": -0.0025,
+                        "passed": False,
+                        "latest_close": 3884.0,
+                    }
+                ],
+            },
+        )
         assert "stop_loss_gap" in payload["embeds"][0]["fields"][2]["value"]
+        assert "本日の定量ランキングTOP3" in payload["embeds"][0]["fields"][4]["name"]
+        assert "ＣＫＤ" in payload["embeds"][0]["fields"][4]["value"]

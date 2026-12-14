@@ -19,6 +19,7 @@ def build_daily_paper_report_payload(
     pending_next_day: list[dict[str, Any]],
     *,
     max_holding_days: int = 20,
+    scan_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a Discord Webhook Embed payload summarizing the daily virtual paper account."""
     color = 0x2ECC71 if summary.total_pnl_jpy >= 0 else 0xE74C3C
@@ -69,16 +70,40 @@ def build_daily_paper_report_payload(
     else:
         pend_val = "翌営業日の新規エントリー予定なし"
 
+    fields: list[dict[str, Any]] = [
+        {"name": "💰 口座残高・損益サマリー", "value": account_val, "inline": False},
+        {"name": f"📦 保有中ポジション ({len(summary.open_positions)}/3)", "value": pos_val[:1000], "inline": False},
+        {"name": "⚡ 本日の約定・決済結果", "value": activity_val[:1000], "inline": False},
+        {"name": "🗓️ 翌営業日 始値エントリー予定（Veto通過）", "value": pend_val[:1000], "inline": False},
+    ]
+
+    if scan_meta:
+        u_cnt = int(scan_meta.get("universe_count", 0))
+        e_cnt = int(scan_meta.get("eligible_count", 0))
+        th = float(scan_meta.get("dynamic_threshold", 0.50))
+        q = float(scan_meta.get("quantile", 0.995))
+        nk_dev = scan_meta.get("nikkei_sma_dev_20_pct")
+        nk_str = f" | 日経20日乖離: `{nk_dev:+.1f}%`" if nk_dev is not None else ""
+        header = f"対象: `{u_cnt}`銘柄（フィルター後 `{e_cnt}`） | 合格ライン(q={q:.3f}): `{th:.4f}`{nk_str}"
+        top3 = scan_meta.get("top_ranked_preview") or []
+        if top3:
+            rank_lines = [header]
+            for idx, item in enumerate(top3[:3], start=1):
+                gap = float(item["gap_to_threshold"])
+                badge = "✅合格" if item.get("passed") else f"ラインまで `{gap:+.4f}`"
+                rank_lines.append(
+                    f"{idx}. **{item['name']} (`{item['code']}`)** `{item['score']:.4f}` ({badge} / 終値 ¥{item['latest_close']:,.0f})"
+                )
+            rank_val = "\n".join(rank_lines)
+        else:
+            rank_val = f"{header}\n本日はフィルター通過対象なし（急落レジーム回避または該当なし）"
+        fields.append({"name": "🔎 本日の定量ランキングTOP3（参考）", "value": rank_val[:1000], "inline": False})
+
     embed: dict[str, Any] = {
         "title": f"📒 仮想口座 日次レポート ({summary.trading_date})",
         "description": f"ペーパートレード仮想口座（初期資金 ¥{summary.initial_capital_jpy:,.0f} / S株1株単位・往復コスト0.3%反映）",
         "color": color,
-        "fields": [
-            {"name": "💰 口座残高・損益サマリー", "value": account_val, "inline": False},
-            {"name": f"📦 保有中ポジション ({len(summary.open_positions)}/3)", "value": pos_val[:1000], "inline": False},
-            {"name": "⚡ 本日の約定・決済結果", "value": activity_val[:1000], "inline": False},
-            {"name": "🗓️ 翌営業日 始値エントリー予定（Veto通過）", "value": pend_val[:1000], "inline": False},
-        ],
+        "fields": fields,
         "footer": {"text": "JP Swing AI — Phase 3 Paper Trading Virtual Account (SQLite)"},
     }
     return {
@@ -92,6 +117,7 @@ def send_daily_paper_report(
     pending_next_day: list[dict[str, Any]],
     *,
     max_holding_days: int = 20,
+    scan_meta: dict[str, Any] | None = None,
     webhook_url: str | None = None,
     dry_run: bool = False,
     output_dir: Path | None = None,
@@ -100,6 +126,7 @@ def send_daily_paper_report(
         summary=summary,
         pending_next_day=pending_next_day,
         max_holding_days=max_holding_days,
+        scan_meta=scan_meta,
     )
 
     if output_dir is not None:
