@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.swing.backtest.simulator import _compute_stop_and_target
+from src.swing.backtest.simulator import _compute_stop_and_target, compute_position_shares
 from src.swing.config import PortfolioConfig
 
 logger = logging.getLogger(__name__)
@@ -192,12 +192,12 @@ class PaperAccountLedger:
     def get_pending_orders(self, signal_date: str | None = None) -> list[dict[str, Any]]:
         if signal_date is not None:
             rows = self.conn.execute(
-                "SELECT * FROM pending_orders WHERE status = 'pending' AND signal_date = ? ORDER BY score DESC, code ASC",
+                "SELECT * FROM pending_orders WHERE status = 'pending' AND signal_date = ? ORDER BY score DESC, id ASC",
                 (signal_date,),
             ).fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT * FROM pending_orders WHERE status = 'pending' ORDER BY signal_date DESC, score DESC, code ASC"
+                "SELECT * FROM pending_orders WHERE status = 'pending' ORDER BY signal_date DESC, score DESC, id ASC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -277,7 +277,7 @@ class PaperAccountLedger:
                     """
                     SELECT * FROM pending_orders
                     WHERE status = 'pending' AND signal_date < ?
-                    ORDER BY signal_date DESC, score DESC, code ASC
+                    ORDER BY signal_date DESC, score DESC, id ASC
                     """,
                     (trading_date,),
                 ).fetchall()
@@ -316,9 +316,14 @@ class PaperAccountLedger:
 
                 open_px = float(bar["open"])
                 exec_buy_px = open_px * (1.0 + half_cost)
-                max_budget = min(cash, total_equity_open * cfg.max_position_pct)
-                shares = int(math.floor(max_budget / exec_buy_px))
-                shares = (shares // cfg.lot_size) * cfg.lot_size
+                stop_px, tp_px = _compute_stop_and_target(exec_buy_px, order["atr_14"], cfg)
+                shares = compute_position_shares(
+                    equity_jpy=total_equity_open,
+                    cash_jpy=cash,
+                    exec_buy_px=exec_buy_px,
+                    stop_px=stop_px,
+                    cfg=cfg,
+                )
                 if shares < cfg.lot_size:
                     self.conn.execute(
                         "UPDATE pending_orders SET status = 'skipped', status_note = 'insufficient_budget_for_1_share' WHERE id = ?",
@@ -327,17 +332,6 @@ class PaperAccountLedger:
                     continue
 
                 cost_jpy = shares * exec_buy_px
-                if cost_jpy > cash + 1e-9:
-                    shares = int(math.floor(cash / exec_buy_px))
-                    cost_jpy = shares * exec_buy_px
-                if shares < cfg.lot_size:
-                    self.conn.execute(
-                        "UPDATE pending_orders SET status = 'skipped', status_note = 'insufficient_cash' WHERE id = ?",
-                        (oid,),
-                    )
-                    continue
-
-                stop_px, tp_px = _compute_stop_and_target(exec_buy_px, order["atr_14"], cfg)
                 cash -= cost_jpy
                 cur = self.conn.execute(
                     """

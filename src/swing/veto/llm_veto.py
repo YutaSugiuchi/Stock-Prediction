@@ -7,6 +7,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import requests
 
 from src.swing.config import EarningsFilterConfig, Phase2Config
@@ -69,14 +71,63 @@ HARD_VETO_PATTERNS: dict[str, list[str]] = {
     ],
 }
 
+ANALYST_DOWNGRADE_PATTERNS: tuple[str, ...] = (
+    r"目標株価.{0,20}(引き?下げ|下方修正|減額)",
+    r"(レーティング|投資判断|格付け?).{0,20}(引き?下げ|格下げ|弱気|売り|アンダーパフォーム|アンダーウェイト)",
+    r"(目標株価|レーティング|投資判断).{0,10}(下げ|引き?下げ|格下げ)",
+)
+
+_TARGET_PRICE_ARROW_RE = re.compile(
+    r"目標株価[^\d]{0,12}([\d,]+(?:\.\d+)?)\s*円?\s*[→⇒]\s*([\d,]+(?:\.\d+)?)\s*円?"
+)
+
+
+def _is_analyst_downgrade_headline(title: str) -> bool:
+    if any(re.search(pat, title) for pat in ANALYST_DOWNGRADE_PATTERNS):
+        return True
+    m = _TARGET_PRICE_ARROW_RE.search(title)
+    if m:
+        try:
+            old_tp = float(m.group(1).replace(",", ""))
+            new_tp = float(m.group(2).replace(",", ""))
+            return new_tp < old_tp
+        except ValueError:
+            return False
+    return False
+
+
+MAJOR_HOLDER_REDUCTION_PATTERNS: tuple[str, ...] = (
+    r"(変更報告書|大量保有).{0,30}(保有減少|減少|売却)",
+    r"(保有割合|保有比率).{0,12}(減少|低下)",
+    r"[（\(]保有減少[）\)]",
+)
+
 VALID_VETO_CATEGORIES = (
     "dilution",
     "downgrade",
     "scandal",
     "speculative",
     "earnings_blackout",
+    "analyst_downgrade",
+    "major_holder_reduction",
     "none",
 )
+
+
+def _business_days_since(published_at: str, as_of_date: str) -> int | None:
+    """Return non-negative business days elapsed from `published_at` to `as_of_date`."""
+    try:
+        pub_dt = pd.to_datetime(str(published_at)[:10], errors="coerce")
+        ref_dt = pd.to_datetime(str(as_of_date)[:10], errors="coerce")
+        if pd.isna(pub_dt) or pd.isna(ref_dt):
+            return None
+        return int(np.busday_count(pub_dt.date(), ref_dt.date()))
+    except Exception:
+        return None
+
+
+def _mask_secrets(msg: str) -> str:
+    return re.sub(r"(key=)[^&\s\"']+", r"\1***", str(msg))
 
 
 @dataclass
@@ -94,6 +145,8 @@ class VetoDecision:
     rule_veto_triggered: bool = False
     rule_veto_matches: list[str] = field(default_factory=list)
     provider_used: str = "rule_only"
+    fallback_reason: str = ""
+    caution_flags: list[str] = field(default_factory=list)
     raw_llm_json: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -113,15 +166,21 @@ class VetoDecision:
             "rule_veto_triggered": self.rule_veto_triggered,
             "rule_veto_matches": list(self.rule_veto_matches),
             "provider_used": self.provider_used,
+            "fallback_reason": self.fallback_reason,
+            "caution_flags": list(self.caution_flags),
         }
 
 
 def evaluate_rule_based_veto(
     intel: CompanyIntelBundle,
     earnings_cfg: EarningsFilterConfig | None = None,
+    *,
+    analyst_downgrade_lookback_bdays: int = 3,
 ) -> tuple[bool, str, list[str]]:
-    """Deterministic Hard Veto check covering earnings blackout (+-2 business days)
-    and unmistakable adverse corporate events in TDnet disclosures / news headlines.
+    """Deterministic Hard Veto check covering:
+    1. Earnings blackout (+-2 business days)
+    2. Unmistakable adverse corporate events in TDnet disclosures / news headlines
+    3. Recent (<=3 business days) brokerage target-price cuts or rating downgrades
     """
     before = earnings_cfg.exclude_days_before if earnings_cfg else 2
     after = earnings_cfg.exclude_days_after if earnings_cfg else 2
@@ -137,15 +196,15 @@ def evaluate_rule_based_veto(
             return True, "earnings_blackout", matches
 
     # 2) Keyword matching on TDnet disclosures and recent news titles
-    texts: list[tuple[str, str]] = []
+    texts: list[tuple[str, str, str]] = []
     for d in intel.disclosures:
-        texts.append(("TDnet", d.title))
+        texts.append(("TDnet", d.published_at, d.title))
     for n in intel.news:
-        texts.append(("News", n.title))
+        texts.append(("News", n.published_at, n.title))
 
     first_category = "none"
     for cat, patterns in HARD_VETO_PATTERNS.items():
-        for src, text in texts:
+        for src, _pub, text in texts:
             for pat in patterns:
                 if re.search(pat, text):
                     if first_category == "none":
@@ -153,12 +212,78 @@ def evaluate_rule_based_veto(
                     matches.append(f"[{cat}/{src}] '{pat}' in {text[:60]}")
                     break
 
+    # 3) Recent (<=3 business days) brokerage target-price cut or rating downgrade
+    for n in intel.news:
+        if _is_analyst_downgrade_headline(n.title):
+            bdays = _business_days_since(n.published_at, intel.as_of_date)
+            if bdays is None or (0 <= bdays <= analyst_downgrade_lookback_bdays):
+                if first_category == "none":
+                    first_category = "analyst_downgrade"
+                day_txt = f"{bdays}営業日前" if bdays is not None else "直近"
+                matches.append(
+                    f"[analyst_downgrade/News ({day_txt})] {n.title[:70]}"
+                )
+
     if matches:
         return True, first_category, matches[:5]
     return False, "none", []
 
 
-def _build_veto_prompt(candidate: BuyCandidate, intel: CompanyIntelBundle) -> str:
+def evaluate_rule_cautions(
+    intel: CompanyIntelBundle,
+    candidate: BuyCandidate | None = None,
+    phase2_cfg: Phase2Config | None = None,
+) -> tuple[bool, str, list[str], list[str]]:
+    """Detect non-fatal caution events (older analyst downgrades, major institutional
+    holder reductions) and escalate major holder reduction to Hard Veto when combined
+    with an overextended/high-price technical zone.
+    """
+    downgrade_bdays = phase2_cfg.analyst_downgrade_lookback_business_days if phase2_cfg else 3
+    high_sma = phase2_cfg.major_holder_reduce_high_sma_dev_pct if phase2_cfg else 5.0
+    high_rsi = phase2_cfg.major_holder_reduce_high_rsi if phase2_cfg else 65.0
+
+    cautions: list[str] = []
+    veto_matches: list[str] = []
+    escalated_veto = False
+    escalated_cat = "none"
+
+    is_high_zone = False
+    if candidate is not None:
+        is_high_zone = (candidate.sma_dev_20_pct >= high_sma) or (candidate.rsi_14 >= high_rsi)
+
+    all_items: list[tuple[str, str, str]] = [
+        ("TDnet", d.published_at, d.title) for d in intel.disclosures
+    ] + [("News", n.published_at, n.title) for n in intel.news]
+
+    for src, pub, title in all_items:
+        # Older (>3 business days) analyst target-price cut / downgrade -> caution flag
+        if src == "News" and _is_analyst_downgrade_headline(title):
+            bdays = _business_days_since(pub, intel.as_of_date)
+            if bdays is not None and bdays > downgrade_bdays:
+                cautions.append(f"直近アナリスト目標株価引下げ/格下げ({bdays}営業日前): {title[:65]}")
+
+        # Large institutional shareholder reduction (大量保有変更報告書・保有減少)
+        if any(re.search(pat, title) for pat in MAJOR_HOLDER_REDUCTION_PATTERNS):
+            cautions.append(f"大口機関投資家の保有減少（変更報告書）: {title[:65]}")
+            if is_high_zone and candidate is not None:
+                escalated_veto = True
+                escalated_cat = "major_holder_reduction"
+                veto_matches.append(
+                    f"[major_holder_reduction/{src}] 保有減少×高値圏(20日乖離 {candidate.sma_dev_20_pct:+.1f}%, RSI {candidate.rsi_14:.1f}): {title[:65]}"
+                )
+
+    return escalated_veto, escalated_cat, veto_matches[:3], cautions[:5]
+
+
+def _build_veto_prompt(
+    candidate: BuyCandidate,
+    intel: CompanyIntelBundle,
+    phase2_cfg: Phase2Config | None = None,
+) -> str:
+    downgrade_bdays = phase2_cfg.analyst_downgrade_lookback_business_days if phase2_cfg else 3
+    high_sma = phase2_cfg.major_holder_reduce_high_sma_dev_pct if phase2_cfg else 5.0
+    high_rsi = phase2_cfg.major_holder_reduce_high_rsi if phase2_cfg else 65.0
+
     disc_lines = [
         f"- [{d.published_at}] {d.title}" for d in intel.disclosures
     ] or ["- (直近14日以内のTDnet適時開示なし)"]
@@ -173,7 +298,7 @@ def _build_veto_prompt(candidate: BuyCandidate, intel: CompanyIntelBundle) -> st
     )
 
     return f"""あなたは日本株スイングトレード（保有期間数日〜数週間）のリスク管理審査官です。
-定量AIモデルが抽出した買い候補銘柄に対し、悪材料による「Hard Veto（強制却下）」審査と「材料要約・過熱感チェック」を行ってください。
+定量AIモデルが抽出した買い候補銘柄に対し、悪材料による「Hard Veto（強制却下）」審査と「材料要約・過熱感・需給警戒チェック」を行ってください。
 
 ## 対象銘柄・定量テクニカル指標（{candidate.signal_date} 大引け時点）
 - 銘柄: {candidate.name} ({candidate.code}) / 業種: {candidate.sector33}
@@ -191,21 +316,29 @@ def _build_veto_prompt(candidate: BuyCandidate, intel: CompanyIntelBundle) -> st
 ## Hard Veto（強制却下）基準 — 以下のいずれかに明確に該当する場合は必ず veto=true にすること
 1. dilution: 増資・第三者割当・新株予約権・MSワラント・大規模売出しなど株式希薄化材料
 2. downgrade: 業績下方修正・減配・無配転落・赤字転落・特別損失計上
-3. scandal: 不祥事・粉飾/不正会計・行政処分・業務停止・重大訴訟・大規模リコール・重大情報漏洩
+3. scandal: 不祥事・粉飾/不正会計・行政処分・業務停止・重大訴訟・大規模リコール・重大情報漏洩・不正アクセス
 4. speculative: 根拠のない仕手化・マネーゲーム・東証の監理/整理/信用規制
 5. earnings_blackout: 決算発表が前後2営業日以内に迫っている（決算跨ぎリスク）
+6. analyst_downgrade: シグナル日から直近{downgrade_bdays}営業日以内の証券会社・アナリストによる目標株価引き下げ、またはレーティング格下げ（原則 Hard Veto）
+7. major_holder_reduction: 大口機関投資家・主要株主による大量保有変更報告書（保有減少）が直近にあり、かつ株価が高値圏（20日線乖離 >= +{high_sma:.1f}% または RSI >= {high_rsi:.0f}）と重なっている場合は見送り（veto=true）
+
+## 警戒事項（caution_flags）基準 — veto=false であっても以下に該当すれば必ず配列に明記すること
+- 大口機関投資家の保有減少（変更報告書）がある場合（高値圏でない場合も含む）
+- {downgrade_bdays + 1}〜14営業日前の目標株価引き下げ・レーティング格下げがある場合
+- 短期的な需給悪化・業績懸念・セクター逆風など注意すべきニュースがある場合
 
 ## 出力形式
 必ず以下のJSONオブジェクトのみを出力してください（マークダウン装飾不要）：
 {{
   "veto": true または false,
-  "veto_category": "dilution" | "downgrade" | "scandal" | "speculative" | "earnings_blackout" | "none",
+  "veto_category": "dilution" | "downgrade" | "scandal" | "speculative" | "earnings_blackout" | "analyst_downgrade" | "major_holder_reduction" | "none",
   "veto_reason": "veto=trueの場合の簡潔な理由（falseなら空文字）",
   "material_summary": "直近の適時開示やニュースの要点要約（日本語で2〜3文。特段の材料がなければ『直近に大きな適時開示・悪材料はなく、需給・テクニカル主導の推移』等と記載）",
   "overheat_check": {{
     "is_overheated": true または false,
     "comment": "5日/20日騰落率・20日乖離・RSI・直近ニュースを踏まえた過熱感評価（日本語1〜2文）"
   }},
+  "caution_flags": ["警戒事項があれば簡潔に列挙（なければ空配列）"],
   "confidence": "high" | "medium" | "low"
 }}
 """
@@ -221,6 +354,18 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     if start == -1 or end == -1 or end <= start:
         raise ValueError(f"No JSON object found in LLM response: {text[:200]}")
     return json.loads(cleaned[start : end + 1])
+
+
+def _extract_http_error_detail(resp: requests.Response) -> str:
+    detail = ""
+    try:
+        j = resp.json()
+        if isinstance(j, dict) and isinstance(j.get("error"), dict):
+            detail = str(j["error"].get("message", "")).strip()
+    except Exception:
+        detail = resp.text[:200].strip()
+    base = f"HTTP {resp.status_code} {resp.reason}"
+    return _mask_secrets(f"{base}: {detail[:180]}" if detail else base)
 
 
 def _call_gemini_json(prompt: str, api_key: str, model: str, timeout: int) -> dict[str, Any]:
@@ -243,6 +388,10 @@ def _call_gemini_json(prompt: str, api_key: str, model: str, timeout: int) -> di
                 },
                 "required": ["is_overheated", "comment"],
             },
+            "caution_flags": {
+                "type": "ARRAY",
+                "items": {"type": "STRING"},
+            },
             "confidence": {"type": "STRING", "enum": ["high", "medium", "low"]},
         },
         "required": [
@@ -251,21 +400,32 @@ def _call_gemini_json(prompt: str, api_key: str, model: str, timeout: int) -> di
             "veto_reason",
             "material_summary",
             "overheat_check",
+            "caution_flags",
             "confidence",
         ],
     }
+
+    # Newer Gemini 3.6+/4 models omit sampling params like `temperature`;
+    # try without `temperature` first for maximum cross-generation compatibility.
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
-            "temperature": 0.1,
             "responseMimeType": "application/json",
             "responseSchema": schema,
         },
     }
     resp = requests.post(url, json=body, timeout=timeout)
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(_extract_http_error_detail(resp))
     data = resp.json()
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
+    parts = data["candidates"][0]["content"]["parts"]
+    text = ""
+    for part in reversed(parts):
+        if isinstance(part, dict) and part.get("text"):
+            text = str(part["text"])
+            break
+    if not text:
+        raise ValueError("Empty text in Gemini API response")
     return _extract_json_object(text)
 
 
@@ -285,7 +445,8 @@ def _call_openai_json(prompt: str, api_key: str, model: str, timeout: int) -> di
         ],
     }
     resp = requests.post(url, headers=headers, json=body, timeout=timeout)
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(_extract_http_error_detail(resp))
     data = resp.json()
     text = data["choices"][0]["message"]["content"]
     return _extract_json_object(text)
@@ -322,34 +483,66 @@ def evaluate_candidate_veto(
     provider_override: str | None = None,
 ) -> VetoDecision:
     """Run two-stage Hard Veto screening:
-    1. Deterministic rule-based check (earnings blackout +-2d & adverse keywords).
-    2. Structured JSON LLM review (Gemini or OpenAI) when API key is configured.
+    1. Deterministic rule-based check (earnings blackout +-2d, adverse keywords,
+       <=3bd analyst target-price cuts/downgrades, and major holder reductions).
+    2. Structured JSON LLM review (Gemini with fallback models, or OpenAI) when API key is configured.
 
     Fail-safe rule: If the deterministic rule triggers Hard Veto, the final decision
     is ALWAYS `veto=True` even if the LLM responds `veto=False`.
+    Whenever LLM review falls back to `rule_only`, `fallback_reason` records the exact cause.
     """
-    rule_veto, rule_cat, rule_matches = evaluate_rule_based_veto(intel, earnings_cfg)
+    rule_veto, rule_cat, rule_matches = evaluate_rule_based_veto(
+        intel,
+        earnings_cfg,
+        analyst_downgrade_lookback_bdays=phase2_cfg.analyst_downgrade_lookback_business_days,
+    )
+    caution_veto, caution_cat, caution_veto_matches, rule_cautions = evaluate_rule_cautions(
+        intel,
+        candidate=candidate,
+        phase2_cfg=phase2_cfg,
+    )
+    if caution_veto:
+        if not rule_veto:
+            rule_veto = True
+            rule_cat = caution_cat
+        rule_matches = (rule_matches + caution_veto_matches)[:5]
+
     provider = (provider_override or os.environ.get("LLM_PROVIDER") or phase2_cfg.llm_provider).strip().lower()
 
     llm_data: dict[str, Any] = {}
     used_provider = "rule_only"
-    prompt = _build_veto_prompt(candidate, intel)
+    fallback_reason = ""
+    prompt = _build_veto_prompt(candidate, intel, phase2_cfg)
 
     if provider == "gemini":
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if api_key:
-            try:
-                llm_data = _call_gemini_json(
-                    prompt,
-                    api_key=api_key,
-                    model=phase2_cfg.gemini_model,
-                    timeout=phase2_cfg.llm_timeout_seconds,
-                )
-                used_provider = f"gemini:{phase2_cfg.gemini_model}"
-            except Exception as exc:
-                logger.warning("Gemini API call failed for %s; falling back to rule_only: %s", candidate.code, exc)
+            model_candidates: list[str] = []
+            for m in [phase2_cfg.gemini_model, *(phase2_cfg.gemini_fallback_models or [])]:
+                m_clean = str(m).strip()
+                if m_clean and m_clean not in model_candidates:
+                    model_candidates.append(m_clean)
+            errors: list[str] = []
+            for m_name in model_candidates:
+                try:
+                    llm_data = _call_gemini_json(
+                        prompt,
+                        api_key=api_key,
+                        model=m_name,
+                        timeout=phase2_cfg.llm_timeout_seconds,
+                    )
+                    used_provider = f"gemini:{m_name}"
+                    break
+                except Exception as exc:
+                    err_txt = _mask_secrets(str(exc))
+                    errors.append(f"{m_name}: {err_txt}")
+                    logger.warning("Gemini API call failed (%s) for %s: %s", m_name, candidate.code, err_txt)
+            if not llm_data:
+                fallback_reason = f"Gemini API呼び出し失敗 ({' / '.join(errors[:2])})"
+                logger.warning("All Gemini models failed for %s; falling back to rule_only: %s", candidate.code, fallback_reason)
         else:
-            logger.info("GEMINI_API_KEY not set; using rule_only fallback for %s", candidate.code)
+            fallback_reason = "GEMINI_API_KEY未設定"
+            logger.warning("GEMINI_API_KEY not set; using rule_only fallback for %s", candidate.code)
     elif provider == "openai":
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         if api_key:
@@ -362,9 +555,14 @@ def evaluate_candidate_veto(
                 )
                 used_provider = f"openai:{phase2_cfg.openai_model}"
             except Exception as exc:
-                logger.warning("OpenAI API call failed for %s; falling back to rule_only: %s", candidate.code, exc)
+                err_txt = _mask_secrets(str(exc))
+                fallback_reason = f"OpenAI API呼び出し失敗 ({phase2_cfg.openai_model}: {err_txt})"
+                logger.warning("OpenAI API call failed for %s; falling back to rule_only: %s", candidate.code, err_txt)
         else:
-            logger.info("OPENAI_API_KEY not set; using rule_only fallback for %s", candidate.code)
+            fallback_reason = "OPENAI_API_KEY未設定"
+            logger.warning("OPENAI_API_KEY not set; using rule_only fallback for %s", candidate.code)
+    else:
+        fallback_reason = f"設定によりrule_only指定 (provider={provider})"
 
     fallback_summary, fallback_oh, fallback_oh_comment = _default_rule_summary(candidate, intel)
 
@@ -380,6 +578,12 @@ def evaluate_candidate_veto(
     confidence = str(llm_data.get("confidence", "medium" if llm_data else "low"))
     if confidence not in ("high", "medium", "low"):
         confidence = "medium"
+
+    raw_llm_cautions = llm_data.get("caution_flags", []) if isinstance(llm_data.get("caution_flags"), list) else []
+    merged_cautions: list[str] = []
+    for c in [*rule_cautions, *(str(x).strip() for x in raw_llm_cautions)]:
+        if c and c not in merged_cautions:
+            merged_cautions.append(c)
 
     # Conservative fail-safe union: rule Hard Veto overrides LLM pass
     final_veto = rule_veto or llm_veto
@@ -409,5 +613,7 @@ def evaluate_candidate_veto(
         rule_veto_triggered=rule_veto,
         rule_veto_matches=rule_matches,
         provider_used=used_provider,
+        fallback_reason=fallback_reason,
+        caution_flags=merged_cautions,
         raw_llm_json=llm_data,
     )

@@ -71,6 +71,12 @@ def _compute_stop_and_target(
     elif cfg.stop_loss_mode == "hybrid":
         atr_stop = entry_price - cfg.atr_stop_mult * float(atr_14)
         stop_price = max(fixed_stop, min(entry_price * 0.985, atr_stop))
+    elif cfg.stop_loss_mode == "atr_wide":
+        # Volatility-adaptive wider stop: clamp(max(stop_loss_pct, ATR% * k), stop_loss_max_pct)
+        atr_stop_pct = (cfg.atr_stop_mult * float(atr_14)) / max(entry_price, 1e-9)
+        max_cap = max(cfg.stop_loss_pct, min(0.20, float(cfg.stop_loss_max_pct)))
+        eff_stop_pct = min(max_cap, max(float(cfg.stop_loss_pct), atr_stop_pct))
+        stop_price = entry_price * (1.0 - eff_stop_pct)
     else:
         raise ValueError(f"Unknown stop_loss_mode: {cfg.stop_loss_mode}")
 
@@ -81,6 +87,37 @@ def _compute_stop_and_target(
         tp_price = entry_price * (1.0 + cfg.take_profit_pct)
 
     return float(stop_price), (float(tp_price) if tp_price is not None else None)
+
+
+def compute_position_shares(
+    *,
+    equity_jpy: float,
+    cash_jpy: float,
+    exec_buy_px: float,
+    stop_px: float,
+    cfg: PortfolioConfig,
+) -> int:
+    """Compute S-kabu share count respecting both max_position_pct and optional
+    per-trade risk budget (`max_risk_per_trade_pct`, volatility-adjusted sizing).
+    """
+    if exec_buy_px <= 0 or cash_jpy <= 0 or equity_jpy <= 0:
+        return 0
+
+    max_budget = min(float(cash_jpy), float(equity_jpy) * float(cfg.max_position_pct))
+    if cfg.max_risk_per_trade_pct is not None and cfg.max_risk_per_trade_pct > 0:
+        half_cost = float(cfg.round_trip_cost_pct) / 2.0
+        est_stop_exit = float(stop_px) * (1.0 - half_cost)
+        risk_per_share = max(float(exec_buy_px) - est_stop_exit, float(exec_buy_px) * 0.01)
+        max_risk_jpy = float(equity_jpy) * float(cfg.max_risk_per_trade_pct)
+        risk_shares = int(math.floor(max_risk_jpy / risk_per_share))
+        max_budget = min(max_budget, risk_shares * float(exec_buy_px))
+
+    shares = int(math.floor(max_budget / float(exec_buy_px)))
+    shares = (shares // cfg.lot_size) * cfg.lot_size
+    if shares * float(exec_buy_px) > float(cash_jpy) + 1e-9:
+        shares = int(math.floor(float(cash_jpy) / float(exec_buy_px)))
+        shares = (shares // cfg.lot_size) * cfg.lot_size
+    return max(0, shares)
 
 
 def run_portfolio_simulation(
@@ -143,7 +180,11 @@ def run_portfolio_simulation(
     mdf_sub = mdf[(mdf["date"] >= all_dates[0]) & (mdf["date"] <= all_dates[-1])]
     daily_market: dict[pd.Timestamp, dict[str, dict]] = {}
     required_cols = ["code", "open", "high", "low", "close"]
-    optional_cols = [c for c in ("atr_14", "in_universe", "entry_allowed_by_event") if c in mdf_sub.columns]
+    optional_cols = [
+        c
+        for c in ("atr_14", "in_universe", "entry_allowed_by_event", "avg_turnover_20d")
+        if c in mdf_sub.columns
+    ]
     cols_to_extract = required_cols + optional_cols
 
     for dt, grp in mdf_sub.groupby("date", sort=True):
@@ -152,15 +193,25 @@ def run_portfolio_simulation(
             day_dict[str(rec["code"])] = rec
         daily_market[pd.Timestamp(dt)] = day_dict
 
-    # Index signals by date
+    # Index signals by date (deterministic tie-break: score DESC, liquidity DESC if available, code ASC)
     daily_signals: dict[pd.Timestamp, list[dict]] = {}
     if not sdf.empty:
-        sdf_sub = sdf[(sdf["date"] >= all_dates[0]) & (sdf["date"] <= all_dates[-1])]
-        for dt, grp in sdf_sub.groupby("date", sort=True):
-            daily_signals[pd.Timestamp(dt)] = (
-                grp.sort_values(["score", "code"], ascending=[False, True])
-                .to_dict(orient="records")
+        sdf_sub = sdf[(sdf["date"] >= all_dates[0]) & (sdf["date"] <= all_dates[-1])].copy()
+        if "avg_turnover_20d" not in sdf_sub.columns and "avg_turnover_20d" in mdf_sub.columns:
+            sdf_sub = sdf_sub.merge(
+                mdf_sub[["date", "code", "avg_turnover_20d"]],
+                on=["date", "code"],
+                how="left",
             )
+        for dt, grp in sdf_sub.groupby("date", sort=True):
+            if "avg_turnover_20d" in grp.columns:
+                ordered = grp.sort_values(
+                    ["score", "avg_turnover_20d", "code"],
+                    ascending=[False, False, True],
+                )
+            else:
+                ordered = grp.sort_values(["score", "code"], ascending=[False, True])
+            daily_signals[pd.Timestamp(dt)] = ordered.to_dict(orient="records")
 
     half_cost = cfg.round_trip_cost_pct / 2.0
     cash = float(cfg.initial_capital_jpy)
@@ -203,24 +254,22 @@ def run_portfolio_simulation(
                     continue
 
                 exec_buy_px = open_px * (1.0 + half_cost)
-                max_budget = min(cash, total_equity_open * cfg.max_position_pct)
-                shares = int(math.floor(max_budget / exec_buy_px))
-                shares = (shares // cfg.lot_size) * cfg.lot_size
-                if shares < cfg.lot_size:
-                    continue
-
-                cost_jpy = shares * exec_buy_px
-                if cost_jpy > cash + 1e-9:
-                    shares = int(math.floor(cash / exec_buy_px))
-                    cost_jpy = shares * exec_buy_px
-                if shares < cfg.lot_size:
-                    continue
-
                 stop_px, tp_px = _compute_stop_and_target(
                     entry_price=exec_buy_px,
                     atr_14=order.get("atr_14"),
                     cfg=cfg,
                 )
+                shares = compute_position_shares(
+                    equity_jpy=total_equity_open,
+                    cash_jpy=cash,
+                    exec_buy_px=exec_buy_px,
+                    stop_px=stop_px,
+                    cfg=cfg,
+                )
+                if shares < cfg.lot_size:
+                    continue
+
+                cost_jpy = shares * exec_buy_px
                 cash -= cost_jpy
                 positions[code] = Position(
                     code=code,

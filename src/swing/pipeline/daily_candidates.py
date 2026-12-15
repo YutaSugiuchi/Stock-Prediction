@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.swing.backtest.simulator import _compute_stop_and_target
+from src.swing.backtest.simulator import _compute_stop_and_target, compute_position_shares
 from src.swing.backtest.threshold import apply_causal_rolling_quantile_threshold
 from src.swing.config import AppConfig
 from src.swing.data.earnings import apply_earnings_and_volatility_filter
@@ -65,8 +65,13 @@ def compute_order_plan(
     stop_pct = (stop_px / exec_buy_px) - 1.0
     trail_act_px = exec_buy_px * (1.0 + cfg.portfolio.trailing_activation_pct)
 
-    max_budget = equity * cfg.portfolio.max_position_pct
-    shares = int(math.floor(max_budget / exec_buy_px)) if exec_buy_px > 0 else 0
+    shares = compute_position_shares(
+        equity_jpy=equity,
+        cash_jpy=equity,
+        exec_buy_px=exec_buy_px,
+        stop_px=stop_px,
+        cfg=cfg.portfolio,
+    )
     est_budget = shares * exec_buy_px
 
     return {
@@ -163,11 +168,28 @@ def extract_daily_candidates(
     # Assemble strictly Out-Of-Sample recent 60-day score history for causal rolling threshold.
     # Never score the past 59 days in-sample with the live model, as in-sample scores are
     # systematically inflated and would distort the dynamic quantile threshold upward.
-    live_oos_cache = Path(cfg.data.processed_dir) / "live_oos_score_history.parquet"
+    # Version cache by model configuration signature so model updates never mix old/new scales.
+    import hashlib
+    import json as _json
+
+    lgbm_sig_payload = {
+        "task_type": model.task_type,
+        "half_life": model.time_decay_half_life_days,
+        "use_early_stopping": model.use_early_stopping,
+        "n_ensemble_seeds": model.n_ensemble_seeds,
+        "n_estimators": cfg.models.get("lgbm", {}).get("n_estimators"),
+        "colsample_bytree": cfg.models.get("lgbm", {}).get("colsample_bytree"),
+    }
+    model_sig = hashlib.sha1(
+        _json.dumps(lgbm_sig_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:10]
+    live_oos_cache = Path(cfg.data.processed_dir) / f"live_oos_score_history_{model_sig}.parquet"
+    is_legacy_model = model.use_early_stopping and model.n_ensemble_seeds == 1
     decay_cache = Path(cfg.data.processed_dir) / "oos_lgbm_10d_reg_C_10y_decay_913d.parquet"
 
+    cache_candidates = (live_oos_cache, decay_cache) if is_legacy_model else (live_oos_cache,)
     hist_frames: list[pd.DataFrame] = []
-    for cache_p in (live_oos_cache, decay_cache):
+    for cache_p in cache_candidates:
         if cache_exists(cache_p):
             loaded = load_dataframe(cache_p)
             loaded["date"] = pd.to_datetime(loaded["date"]).dt.tz_localize(None).dt.normalize()
@@ -243,9 +265,13 @@ def extract_daily_candidates(
     except Exception as exc:
         logger.debug("Could not persist live_oos_score_history cache: %s", exc)
 
-    # Apply overheat & Nikkei crash regime filter (causal)
+    # Apply overheat, volatility cap & Nikkei crash regime filter (causal)
     if cfg.overheat_filter.enabled:
-        f_cols = [c for c in ("date", "code", "sma_dev_20", "rsi_14", "nikkei_sma_dev_20") if c in recent_panel.columns]
+        f_cols = [
+            c
+            for c in ("date", "code", "sma_dev_20", "rsi_14", "nikkei_sma_dev_20", "atr_pct_14")
+            if c in recent_panel.columns
+        ]
         merged = recent_scores.merge(recent_panel[f_cols], on=["date", "code"], how="left")
         keep = pd.Series(True, index=merged.index)
         if "sma_dev_20" in merged.columns:
@@ -254,6 +280,8 @@ def extract_daily_candidates(
             keep &= merged["rsi_14"].fillna(0.5) <= cfg.overheat_filter.max_rsi_14
         if "nikkei_sma_dev_20" in merged.columns:
             keep &= merged["nikkei_sma_dev_20"].fillna(0.0) >= cfg.overheat_filter.min_nikkei_sma_dev_20
+        if cfg.overheat_filter.max_atr_pct_14 is not None and "atr_pct_14" in merged.columns:
+            keep &= merged["atr_pct_14"].fillna(0.0) <= float(cfg.overheat_filter.max_atr_pct_14)
         filtered_scores = merged[["date", "code", "score"]].copy()
         filtered_scores.loc[~keep, "score"] = 0.0
     else:
@@ -290,7 +318,14 @@ def extract_daily_candidates(
         today_full["in_universe"].fillna(False)
         & today_full["entry_allowed_by_event"].fillna(True)
         & (today_full["raw_score"] > 0.0)
-    ].sort_values(["raw_score", "code"], ascending=[False, True])
+    ].copy()
+    if "avg_turnover_20d" in eligible.columns:
+        eligible = eligible.sort_values(
+            ["raw_score", "avg_turnover_20d", "code"],
+            ascending=[False, False, True],
+        )
+    else:
+        eligible = eligible.sort_values(["raw_score", "code"], ascending=[False, True])
 
     passed = eligible[eligible["passed_dynamic_threshold"].fillna(False)]
     top_k = int(cfg.portfolio.top_k_candidates_per_day)

@@ -86,7 +86,9 @@ class PortfolioConfig:
     round_trip_cost_pct: float = 0.003
     stop_loss_mode: str = "fixed_pct"
     stop_loss_pct: float = 0.08
+    stop_loss_max_pct: float = 0.15
     atr_stop_mult: float = 2.5
+    max_risk_per_trade_pct: float | None = None
     take_profit_pct: float | None = 0.12
     atr_take_profit_mult: float | None = None
     enable_trailing_stop: bool = False
@@ -112,6 +114,7 @@ class OverheatFilterConfig:
     max_sma_dev_20: float = 0.10
     max_rsi_14: float = 0.75
     min_nikkei_sma_dev_20: float = -0.04
+    max_atr_pct_14: float | None = None
 
 
 @dataclass
@@ -122,9 +125,15 @@ class Phase2Config:
     tdnet_api_base: str = "https://webapi.yanoshin.jp/webapi/tdnet/list"
     jpx_earnings_page_url: str = "https://www.jpx.co.jp/listing/event-schedules/financial-announcement/index.html"
     llm_provider: str = "gemini"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_models: list[str] = field(
+        default_factory=lambda: ["gemini-3.8-flash", "gemini-4-hydrogen"]
+    )
     openai_model: str = "gpt-4o-mini"
     llm_timeout_seconds: int = 30
+    analyst_downgrade_lookback_business_days: int = 3
+    major_holder_reduce_high_sma_dev_pct: float = 5.0
+    major_holder_reduce_high_rsi: float = 65.0
     chart_lookback_days: int = 65
     output_dir: str = "data/notifications"
     notify_on_no_candidates: bool = False
@@ -178,7 +187,7 @@ class AppConfig:
             raise ValueError("lot_size must be 1 for S-kabu (1-share) simulation")
         if self.portfolio.round_trip_cost_pct < 0.003 - 1e-12:
             raise ValueError("round_trip_cost_pct must be >= 0.003 (0.3%) per project constraints")
-        if self.portfolio.stop_loss_mode not in ("fixed_pct", "atr", "hybrid"):
+        if self.portfolio.stop_loss_mode not in ("fixed_pct", "atr", "hybrid", "atr_wide"):
             raise ValueError(f"Unsupported stop_loss_mode: {self.portfolio.stop_loss_mode}")
         if self.portfolio.max_holding_days < 1:
             raise ValueError("max_holding_days must be >= 1")

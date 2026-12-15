@@ -29,7 +29,11 @@ class GlobalLGBMModel(SwingModel):
         self.time_decay_half_life_days = (
             time_decay_half_life_days if time_decay_half_life_days is not None else param_hl
         )
+        self.use_early_stopping: bool = bool(self.params.pop("use_early_stopping", True))
+        self.n_ensemble_seeds: int = max(1, int(self.params.pop("n_ensemble_seeds", 1)))
+        self.seed_stride: int = max(1, int(self.params.pop("seed_stride", 101)))
         self.model: lgb.LGBMClassifier | lgb.LGBMRegressor | None = None
+        self.models_: list[lgb.LGBMClassifier | lgb.LGBMRegressor] = []
         self.feature_medians_: pd.Series | None = None
         self.clip_low_: pd.Series | None = None
         self.clip_high_: pd.Series | None = None
@@ -78,9 +82,9 @@ class GlobalLGBMModel(SwingModel):
         if len(clean) < 100:
             raise ValueError(f"Insufficient training rows for LightGBM: {len(clean)}")
 
-        # Chronological internal validation split with purge gap for early stopping
+        # Chronological internal validation split with purge gap (only when early stopping is enabled)
         dates = np.sort(clean["date"].unique())
-        use_es = len(dates) >= 80
+        use_es = self.use_early_stopping and (len(dates) >= 80)
         if use_es:
             val_len = max(15, int(len(dates) * 0.15))
             fit_end_idx = len(dates) - val_len - self.purge_days
@@ -119,37 +123,55 @@ class GlobalLGBMModel(SwingModel):
             "verbose": -1,
         }
         default_params.update(self.params)
+        base_seed = int(default_params.get("random_state", 42))
 
+        self.models_ = []
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if self.task_type == "classification":
                 y_fit_bin = y_fit.astype(int)
-                self.model = lgb.LGBMClassifier(**default_params)
-                if X_val is not None and len(np.unique(y_val.astype(int))) == 2:
-                    self.model.fit(
-                        X_fit,
-                        y_fit_bin,
-                        sample_weight=w_fit,
-                        eval_set=[(X_val, y_val.astype(int))],
-                        callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
-                    )
-                else:
-                    self.model.fit(X_fit, y_fit_bin, sample_weight=w_fit)
+                for i in range(self.n_ensemble_seeds):
+                    seed_i = base_seed + i * self.seed_stride
+                    p_i = dict(default_params)
+                    p_i["random_state"] = seed_i
+                    p_i["bagging_seed"] = seed_i + 17
+                    p_i["feature_fraction_seed"] = seed_i + 31
+                    clf = lgb.LGBMClassifier(**p_i)
+                    if X_val is not None and len(np.unique(y_val.astype(int))) == 2:
+                        clf.fit(
+                            X_fit,
+                            y_fit_bin,
+                            sample_weight=w_fit,
+                            eval_set=[(X_val, y_val.astype(int))],
+                            callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
+                        )
+                    else:
+                        clf.fit(X_fit, y_fit_bin, sample_weight=w_fit)
+                    self.models_.append(clf)
             else:
                 y_fit_f = y_fit.astype(np.float32)
                 self.reg_mean_ = float(np.mean(y_fit_f))
                 self.reg_std_ = float(np.std(y_fit_f)) or 1.0
-                self.model = lgb.LGBMRegressor(**default_params)
-                if X_val is not None and len(y_val) > 20:
-                    self.model.fit(
-                        X_fit,
-                        y_fit_f,
-                        sample_weight=w_fit,
-                        eval_set=[(X_val, y_val.astype(np.float32))],
-                        callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
-                    )
-                else:
-                    self.model.fit(X_fit, y_fit_f, sample_weight=w_fit)
+                for i in range(self.n_ensemble_seeds):
+                    seed_i = base_seed + i * self.seed_stride
+                    p_i = dict(default_params)
+                    p_i["random_state"] = seed_i
+                    p_i["bagging_seed"] = seed_i + 17
+                    p_i["feature_fraction_seed"] = seed_i + 31
+                    reg = lgb.LGBMRegressor(**p_i)
+                    if X_val is not None and len(y_val) > 20:
+                        reg.fit(
+                            X_fit,
+                            y_fit_f,
+                            sample_weight=w_fit,
+                            eval_set=[(X_val, y_val.astype(np.float32))],
+                            callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
+                        )
+                    else:
+                        reg.fit(X_fit, y_fit_f, sample_weight=w_fit)
+                    self.models_.append(reg)
+
+        self.model = self.models_[0]
 
     def predict_scores(
         self,
@@ -157,7 +179,7 @@ class GlobalLGBMModel(SwingModel):
         feature_cols: list[str],
         history_df: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
-        if self.model is None:
+        if not self.models_:
             raise RuntimeError("Model must be fitted before prediction")
         if test_df.empty:
             return pd.DataFrame(columns=["date", "code", "score"])
@@ -166,9 +188,11 @@ class GlobalLGBMModel(SwingModel):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if self.task_type == "classification":
-                scores = self.model.predict_proba(X_test)[:, 1]
+                preds = [m.predict_proba(X_test)[:, 1] for m in self.models_]
+                scores = np.mean(preds, axis=0)
             else:
-                raw_pred = self.model.predict(X_test)
+                raw_preds = [m.predict(X_test) for m in self.models_]
+                raw_pred = np.mean(raw_preds, axis=0)
                 # Map regression prediction to (0, 1) score via training-standardized sigmoid
                 z = np.clip((raw_pred - self.reg_mean_) / (self.reg_std_ + 1e-9), -6.0, 6.0)
                 scores = 1.0 / (1.0 + np.exp(-z))

@@ -183,3 +183,145 @@ def test_order_plan_respects_30pct_cap_and_skabu_lot() -> None:
     assert plan["recommended_shares"] >= 1
     assert plan["stop_loss_price"] < plan["recommended_entry_price"]
     assert plan["trailing_activation_price"] > plan["recommended_entry_price"]
+
+
+def test_news_static_noise_filter_and_alias_expansion() -> None:
+    from src.swing.veto.news_fetcher import (
+        _build_search_aliases,
+        _is_relevant_to_company,
+        _news_priority_score,
+        is_static_noise_news,
+    )
+
+    assert is_static_noise_news("リガク・ホールディングス(株)【268A】：企業情報（決算時期・代表者名など） - Yahoo!ファイナンス") is True
+    assert is_static_noise_news("ＳＷＣＣ(株)【5805】：株主優待 - Yahoo!ファイナンス") is True
+    assert is_static_noise_news("第一工業製薬(株)【4461】：今の株価の理由は？値動きの背景をAIが解説 - Yahoo!ファイナンス") is True
+    assert is_static_noise_news("SWCC－大和が目標株価引き下げ 国内電力インフラを中心とした安定成長に期待 - Yahoo!ファイナンス") is False
+    assert is_static_noise_news("株式会社みずほ銀行が第一工業製薬株式の変更報告書を提出（保有減少） - ｄメニューニュース") is False
+
+    aliases = _build_search_aliases("268A", "リガク・ホールディングス")
+    assert "リガクHD" in aliases
+    assert "リガク" in aliases
+    assert "SWCC" in _build_search_aliases("5805", "ＳＷＣＣ")
+    assert "日東紡" in _build_search_aliases("3110", "日東紡績")
+
+    # Relevance filter must drop unrelated companies and coincidental price numbers like "3110円"
+    assert _is_relevant_to_company("リガクHD－野村が目標株価引き下げ", "268A", aliases) is True
+    assert _is_relevant_to_company("セレンディップ・ホールディングス＜7318＞株式の変更報告書を提出", "268A", aliases) is False
+    assert _is_relevant_to_company("宅配ピザ1枚、福井市が3110円で最高", "3110", _build_search_aliases("3110", "日東紡績")) is False
+    assert _is_relevant_to_company("【アナリスト評価】デクセリアルズ、目標株価1,600円に引下げ", "4461", _build_search_aliases("4461", "第一工業製薬")) is False
+
+    assert _news_priority_score("SWCC－大和が目標株価引き下げ") > _news_priority_score("SWCCが新工場を建設")
+    assert _news_priority_score("変更報告書を提出（保有減少）") > _news_priority_score("SWCCが新工場を建設")
+
+
+def test_analyst_downgrade_veto_and_major_holder_reduction_rules() -> None:
+    p2_cfg = Phase2Config(llm_provider="rule_only")
+    base_cand = _sample_candidate()
+
+    # 1) Same-day target price cut (<= 3 business days) -> Hard Veto
+    intel_swcc = CompanyIntelBundle(
+        code="5805",
+        name="ＳＷＣＣ",
+        as_of_date="2026-12-15",
+        news=[NewsItem("2026-12-15 01:18", "SWCC－大和が目標株価引き下げ 国内電力インフラを中心とした安定成長に期待")],
+    )
+    dec_swcc = evaluate_candidate_veto(base_cand, intel_swcc, p2_cfg)
+    assert dec_swcc.veto is True
+    assert dec_swcc.veto_category == "analyst_downgrade"
+
+    # 1b) Numeric arrow target price cut (TradingView style: 4900円→3400円) -> Hard Veto,
+    #     while arrow target price raise (14600円→16000円) -> Pass
+    intel_tv_cut = CompanyIntelBundle(
+        code="6752",
+        name="パナソニックHD",
+        as_of_date="2026-12-15",
+        news=[NewsItem("2026-12-13 23:00", "＊パナソニックH－JPMが投資判断を「Neutral」継続、目標株価4900円→3400円 - TradingView")],
+    )
+    dec_tv_cut = evaluate_candidate_veto(base_cand, intel_tv_cut, p2_cfg)
+    assert dec_tv_cut.veto is True
+    assert dec_tv_cut.veto_category == "analyst_downgrade"
+
+    intel_tv_raise = CompanyIntelBundle(
+        code="6532",
+        name="ベイカレント",
+        as_of_date="2026-12-15",
+        news=[NewsItem("2026-12-14 07:50", "＊ベイカレント－GSが投資判断を「買い」継続、目標株価14600円→16000円 - TradingView")],
+    )
+    dec_tv_raise = evaluate_candidate_veto(base_cand, intel_tv_raise, p2_cfg)
+    assert dec_tv_raise.veto is False
+
+    # 2) Older (> 3 business days) target price cut -> Pass with caution flag
+    intel_old_cut = CompanyIntelBundle(
+        code="6407",
+        name="ＣＫＤ",
+        as_of_date="2026-12-15",
+        news=[NewsItem("2026-12-01 12:00", "【アナリスト評価】ＣＫＤ、目標株価7,210円に引下げ（欧州系大手証券）")],
+    )
+    dec_old = evaluate_candidate_veto(base_cand, intel_old_cut, p2_cfg)
+    assert dec_old.veto is False
+    assert any("目標株価引下げ" in c for c in dec_old.caution_flags)
+
+    # 3) Major holder reduction in normal zone -> Pass with caution flag
+    intel_hold = CompanyIntelBundle(
+        code="4461",
+        name="第一工業製薬",
+        as_of_date="2026-12-15",
+        news=[NewsItem("2026-12-07 05:50", "みずほ銀行とアセットマネジメントOneが第一工業製薬株式の変更報告書を提出（保有減少）")],
+    )
+    dec_hold_normal = evaluate_candidate_veto(base_cand, intel_hold, p2_cfg)
+    assert dec_hold_normal.veto is False
+    assert any("保有減少" in c for c in dec_hold_normal.caution_flags)
+
+    # 4) Major holder reduction in overextended/high zone -> Hard Veto
+    high_cand = _sample_candidate()
+    high_cand.sma_dev_20_pct = 6.5
+    high_cand.rsi_14 = 68.0
+    dec_hold_high = evaluate_candidate_veto(high_cand, intel_hold, p2_cfg)
+    assert dec_hold_high.veto is True
+    assert dec_hold_high.veto_category == "major_holder_reduction"
+
+
+def test_gemini_fallback_model_retry_and_discord_fallback_reason() -> None:
+    cand = _sample_candidate()
+    intel = CompanyIntelBundle(code=cand.code, name=cand.name, as_of_date=cand.signal_date)
+    p2_cfg = Phase2Config(
+        llm_provider="gemini",
+        gemini_model="gemini-primary-404",
+        gemini_fallback_models=["gemini-fallback-ok"],
+    )
+    ok_resp = {
+        "veto": False,
+        "veto_category": "none",
+        "veto_reason": "",
+        "material_summary": "特段の悪材料なし",
+        "overheat_check": {"is_overheated": False, "comment": "落ち着いている"},
+        "caution_flags": ["出来高減少に留意"],
+        "confidence": "high",
+    }
+
+    def side_effect(prompt: str, api_key: str, model: str, timeout: int):
+        if model == "gemini-primary-404":
+            raise RuntimeError("HTTP 404 Not Found: model retired")
+        return ok_resp
+
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}):
+        with patch("src.swing.veto.llm_veto._call_gemini_json", side_effect=side_effect):
+            dec = evaluate_candidate_veto(cand, intel, p2_cfg)
+
+    assert dec.veto is False
+    assert dec.provider_used == "gemini:gemini-fallback-ok"
+    assert dec.fallback_reason == ""
+    assert "出来高減少に留意" in dec.caution_flags
+
+    # All Gemini models fail -> rule_only with explicit fallback_reason in Discord embed
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}):
+        with patch("src.swing.veto.llm_veto._call_gemini_json", side_effect=RuntimeError("HTTP 404 Not Found")):
+            dec_fail = evaluate_candidate_veto(cand, intel, p2_cfg)
+
+    assert dec_fail.provider_used == "rule_only"
+    assert "404" in dec_fail.fallback_reason
+    payload = build_candidate_discord_payload(cand, dec_fail, intel)
+    assert "フォールバック理由" in payload["embeds"][0]["description"]
+    assert "404" in payload["embeds"][0]["description"]
+

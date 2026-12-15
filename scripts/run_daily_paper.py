@@ -151,15 +151,31 @@ def main() -> None:
                     earnings_cfg=cfg.earnings_filter,
                     provider_override=args.provider,
                 )
+                if decision.fallback_reason:
+                    logger.warning(
+                        "  [LLM FALLBACK] %s (%s) -> %s (reason: %s)",
+                        cand.name,
+                        cand.code,
+                        decision.provider_used,
+                        decision.fallback_reason,
+                    )
                 if decision.veto:
                     logger.info(
-                        "  [HARD VETO] %s (%s) [%s]: %s",
+                        "  [HARD VETO] %s (%s) [%s] (%s): %s",
                         cand.name,
                         cand.code,
                         decision.veto_category,
+                        decision.provider_used,
                         decision.veto_reason,
                     )
                     continue
+                if decision.caution_flags:
+                    logger.info(
+                        "  [CAUTION] %s (%s): %s",
+                        cand.name,
+                        cand.code,
+                        " | ".join(decision.caution_flags),
+                    )
 
                 ticker_ohlcv = panel_upto[panel_upto["code"].astype(str) == cand.code][
                     ["date", "open", "high", "low", "close", "volume"]

@@ -227,3 +227,46 @@ def test_trailing_stop_activates_causally_next_day_and_locks_profit() -> None:
     assert tr["exit_price"] == pytest.approx(1300.0 * 0.94 * (1.0 - 0.0015))
     assert tr["pnl_pct"] > 0.20  # Captured > +20% runner beyond old +15% cap
 
+
+def test_atr_wide_stop_and_volatility_adjusted_position_sizing() -> None:
+    """atr_wide mode uses clamp(max(stop_loss_pct, ATR%*k), stop_loss_max_pct), and
+    max_risk_per_trade_pct scales shares down on wider stops so 1-trade max loss <= budget.
+    """
+    from src.swing.backtest.simulator import _compute_stop_and_target, compute_position_shares
+
+    cfg = PortfolioConfig(
+        initial_capital_jpy=500_000.0,
+        max_positions=3,
+        max_position_pct=0.30,
+        lot_size=1,
+        round_trip_cost_pct=0.003,
+        stop_loss_mode="atr_wide",
+        stop_loss_pct=0.08,
+        stop_loss_max_pct=0.14,
+        atr_stop_mult=1.8,
+        max_risk_per_trade_pct=0.025,  # max 12,500 JPY loss per trade
+    )
+    entry = 1000.0
+    # Low ATR% (2.0% -> 1.8*2%=3.6% < 8% floor) => stop at -8% (920)
+    stop_low, _ = _compute_stop_and_target(entry, atr_14=20.0, cfg=cfg)
+    assert stop_low == pytest.approx(920.0)
+
+    # Medium-high ATR% (6.0% -> 1.8*6%=10.8% between 8% and 14%) => stop at -10.8% (892)
+    stop_mid, _ = _compute_stop_and_target(entry, atr_14=60.0, cfg=cfg)
+    assert stop_mid == pytest.approx(892.0)
+
+    # Extreme ATR% (9.0% -> 1.8*9%=16.2% > 14% cap) => capped at -14% (860)
+    stop_high, _ = _compute_stop_and_target(entry, atr_14=90.0, cfg=cfg)
+    assert stop_high == pytest.approx(860.0)
+
+    # Volatility-adjusted position sizing: wider stop -> fewer shares; max loss <= 2.5% of equity
+    sh_low = compute_position_shares(equity_jpy=500_000.0, cash_jpy=500_000.0, exec_buy_px=entry, stop_px=stop_low, cfg=cfg)
+    sh_mid = compute_position_shares(equity_jpy=500_000.0, cash_jpy=500_000.0, exec_buy_px=entry, stop_px=stop_mid, cfg=cfg)
+    sh_high = compute_position_shares(equity_jpy=500_000.0, cash_jpy=500_000.0, exec_buy_px=entry, stop_px=stop_high, cfg=cfg)
+    assert sh_low >= sh_mid > sh_high > 0
+    for sh, st in ((sh_low, stop_low), (sh_mid, stop_mid), (sh_high, stop_high)):
+        est_loss = sh * (entry - st * (1.0 - 0.0015))
+        assert est_loss <= 500_000.0 * 0.025 + 1e-6
+        assert sh * entry <= 500_000.0 * 0.30 + 1e-6
+
+

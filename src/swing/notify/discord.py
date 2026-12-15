@@ -29,7 +29,8 @@ def build_candidate_discord_payload(
         raise ValueError(f"Refusing to build buy notification for Veto-rejected stock: {candidate.code}")
 
     prefix = "[プレビュー確認] " if is_preview else ""
-    color = 0xF39C12 if veto.is_overheated else 0x2ECC71  # Orange if overheated caution, else Green
+    has_caution = bool(getattr(veto, "caution_flags", None))
+    color = 0xF39C12 if (veto.is_overheated or has_caution) else 0x2ECC71
 
     earnings_txt = (
         f"{intel.upcoming_earnings_date} ({intel.business_days_to_earnings:+d}営業日)"
@@ -64,18 +65,28 @@ def build_candidate_discord_payload(
     )
 
     oh_badge = "⚠️ 過熱感に注意" if veto.is_overheated else "✅ 過熱感なし"
+    provider_desc = f"`{veto.provider_used}`"
+    fallback_reason = str(getattr(veto, "fallback_reason", "") or "").strip()
+    if veto.provider_used == "rule_only" and fallback_reason:
+        provider_desc += f" (⚠️ フォールバック理由: {fallback_reason[:140]})"
 
+    fields: list[dict[str, Any]] = [
+        {"name": "📌 発注・リスク管理プラン", "value": order_val, "inline": False},
+        {"name": "📊 定量・テクニカル指標", "value": quant_val, "inline": False},
+        {"name": "📰 材料・適時開示 要約", "value": veto.material_summary[:1000], "inline": False},
+        {"name": f"🔥 過熱感チェック ({oh_badge})", "value": veto.overheat_comment[:1000], "inline": False},
+    ]
+    if has_caution:
+        caution_val = "\n".join(f"• {c}" for c in veto.caution_flags[:5])
+        fields.append({"name": "⚠️ 警戒事項（ニュース・需給リスク）", "value": caution_val[:1000], "inline": False})
+    fields.append({"name": "🔗 主な直近開示・ニュース", "value": headlines_val[:1000], "inline": False})
+
+    title_icon = "🟡" if has_caution else "🟢"
     embed: dict[str, Any] = {
-        "title": f"{prefix}🟢 スイング買い候補通過: {candidate.name} ({candidate.code})",
-        "description": f"業種: **{candidate.sector33}** | シグナル日: `{candidate.signal_date}` | 審査: `{veto.provider_used}`",
+        "title": f"{prefix}{title_icon} スイング買い候補通過: {candidate.name} ({candidate.code})",
+        "description": f"業種: **{candidate.sector33}** | シグナル日: `{candidate.signal_date}` | 審査: {provider_desc}",
         "color": color,
-        "fields": [
-            {"name": "📌 発注・リスク管理プラン", "value": order_val, "inline": False},
-            {"name": "📊 定量・テクニカル指標", "value": quant_val, "inline": False},
-            {"name": "📰 材料・適時開示 要約", "value": veto.material_summary[:1000], "inline": False},
-            {"name": f"🔥 過熱感チェック ({oh_badge})", "value": veto.overheat_comment[:1000], "inline": False},
-            {"name": "🔗 主な直近開示・ニュース", "value": headlines_val[:1000], "inline": False},
-        ],
+        "fields": fields,
         "footer": {
             "text": "Phase 1 採用モデル (10年Expanding/半減期2.5年/動的q=0.995) + Phase 2 Hard Veto通過"
         },

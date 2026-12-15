@@ -254,4 +254,41 @@ def test_lgbm_time_decay_weights_monotonic_within_train_fold() -> None:
     assert np.isclose(np.mean(w), 1.0, rtol=1e-5)
 
 
+def test_lgbm_multi_seed_ensemble_no_leakage_and_continuous_scores() -> None:
+    """Fixed-tree multi-seed GlobalLGBMModel must fit preprocessing strictly on train_df
+    and produce continuous, non-collapsed scores across stocks.
+    """
+    from src.swing.models.lgbm_model import GlobalLGBMModel
+
+    ohlcv, bench = _make_synthetic_market(n_days=140, n_stocks=8, seed=19)
+    pit = apply_point_in_time_universe(ohlcv, min_avg_turnover_jpy=100_000_000.0, min_price_jpy=100.0, max_universe_size=8)
+    ev = apply_earnings_and_volatility_filter(pit, None, EarningsFilterConfig())
+    feat_df = build_features_and_targets(ev, bench, FeaturesConfig(), TargetConfig(mode="excess_return_reg", horizon_days=10))
+    feat_cols = get_feature_columns(feat_df)
+
+    dates = sorted(feat_df["date"].unique())
+    train_df = feat_df[feat_df["date"] <= dates[100]].copy()
+    test_df = feat_df[feat_df["date"] >= dates[111]].copy()
+
+    model = GlobalLGBMModel(
+        params={
+            "n_estimators": 60,
+            "min_child_samples": 10,
+            "use_early_stopping": False,
+            "n_ensemble_seeds": 3,
+            "colsample_bytree": 0.7,
+        },
+        task_type="regression",
+        purge_days=10,
+        time_decay_half_life_days=365.0,
+    )
+    model.fit(train_df, feat_cols, target_col="target")
+    assert len(model.models_) == 3
+    preds = model.predict_scores(test_df, feat_cols)
+    assert len(preds) == len(test_df)
+    assert preds["score"].between(0.0, 1.0).all()
+    assert preds["score"].nunique() >= len(test_df) * 0.5
+
+
+
 

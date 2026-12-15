@@ -75,9 +75,11 @@ portfolio:
   max_position_pct: 0.30              # 総資産の30%上限 (現金10%クッションでDD<=20%厳守)
   lot_size: 1                         # SBI S株想定: 1株単位
   round_trip_cost_pct: 0.003          # 往復0.3% (片道0.15%を不利に反映)
-  stop_loss_mode: "hybrid"            # "fixed_pct" | "atr" | "hybrid"
+  stop_loss_mode: "atr_wide"          # "fixed_pct" | "atr" | "hybrid" | "atr_wide" (案C採用)
   stop_loss_pct: 0.08                 # -8% 逆指値下限
-  atr_stop_mult: 2.5                  # ATR倍率
+  stop_loss_max_pct: 0.12             # -12% 逆指値上限 (ATR連動時のキャップ)
+  atr_stop_mult: 1.8                  # ATR倍率 (max(8%, ATR% * 1.8), 上限12%)
+  max_risk_per_trade_pct: 0.025       # 1トレード最大許容損失 = 総資産の2.5% (ボラ調整ポジションサイズ)
   take_profit_pct: null               # トレーリングストップ運用時は上限なし
   atr_take_profit_mult: null
   enable_trailing_stop: true          # 因果的トレーリングストップ (翌営業日適用)
@@ -86,11 +88,11 @@ portfolio:
   trailing_atr_mult: null
   max_holding_days: 20                # 最大保有営業日数 (タイムストップ)
   top_k_candidates_per_day: 5         # 日次抽出上位銘柄数 (3〜5銘柄)
-  min_score_threshold: 0.50           # 動的閾値の下限フロア (Dynamic q=0.995併用)
+  min_score_threshold: 0.50           # 動的閾値の下限フロア (Dynamic q=0.998併用)
 
 dynamic_threshold:
   enabled: true
-  quantile: 0.995                     # 直近60営業日のユニバース上位0.5%
+  quantile: 0.998                     # 連続スコア化後の厳選閾値 (直近60営業日の上位0.2%)
   lookback_days: 60
   min_floor_score: 0.50
 
@@ -99,11 +101,14 @@ overheat_filter:
   max_sma_dev_20: 0.10                # 20日線乖離 > +10% の急騰過熱株を回避
   max_rsi_14: 0.75                    # RSI > 75 の買われ過ぎを回避
   min_nikkei_sma_dev_20: -0.04        # 日経平均が20日線比-4%超の急落局面では新規買い停止
+  max_atr_pct_14: 0.055               # ATR14/Close > 5.5% の超高ボラ銘柄を除外 (案C採用)
 
 models:
   lgbm:
     time_decay_half_life_days: 913.0  # 半減期 2.5年 (直近相場適応 + 10年暴落記憶)
-    n_estimators: 300
+    use_early_stopping: false         # Step 1修正: L2早期打ち切り(best_iteration_=1)によるスコア同率圧縮を解消
+    n_ensemble_seeds: 1               # 案1A採用 (マルチシード折衷案より高速かつ好成績)
+    n_estimators: 60
     learning_rate: 0.03
     num_leaves: 31
     max_depth: 5
@@ -146,9 +151,15 @@ phase2:
   tdnet_api_base: "https://webapi.yanoshin.jp/webapi/tdnet/list"
   jpx_earnings_page_url: "https://www.jpx.co.jp/listing/event-schedules/financial-announcement/index.html"
   llm_provider: "gemini"              # "gemini" | "openai" | "rule_only"
-  gemini_model: "gemini-2.5-flash"
+  gemini_model: "gemini-3.5-flash-lite"
+  gemini_fallback_models:
+    - "gemini-3.8-flash"
+    - "gemini-4-hydrogen"
   openai_model: "gpt-4o-mini"
   llm_timeout_seconds: 30
+  analyst_downgrade_lookback_business_days: 3
+  major_holder_reduce_high_sma_dev_pct: 5.0
+  major_holder_reduce_high_rsi: 65.0
   chart_lookback_days: 65             # 直近約3ヶ月 (65営業日) ローソク足チャート
   output_dir: "data/notifications"    # チャート画像・通知JSON・Vetoレポート保存先
   notify_on_no_candidates: false      # 候補0件の日もDiscord通知するか

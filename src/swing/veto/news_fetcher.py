@@ -229,6 +229,189 @@ def fetch_tdnet_disclosures(
     return results, warnings_list
 
 
+STATIC_NOISE_PATTERNS: tuple[str, ...] = (
+    r"[：:]\s*企業情報",
+    r"[：:]\s*株主優待",
+    r"[：:]\s*決算情報",
+    r"[：:]\s*株価[・･]株式情報",
+    r"[：:]\s*株価予想",
+    r"[：:]\s*配当",
+    r"[：:]\s*掲示板",
+    r"[：:]\s*時系列",
+    r"[：:]\s*チャート",
+    r"[：:]\s*プロフィール",
+    r"[：:]\s*信用残",
+    r"[：:]\s*業績",
+    r"[：:]\s*現物信用売買内訳",
+    r"[：:]\s*ニュース\s*[-－]",
+    r"今の株価の理由は[？?]",
+    r"値動きの背景をAIが解説",
+    r"の株価[・･]株式\s*[-－]\s*QUICK",
+    r"の株価[・･]株主優待など",
+    r"株価動向とリアルタイム相場",
+)
+
+PRIORITY_EVENT_PATTERNS: tuple[tuple[int, str], ...] = (
+    (100, r"目標株価.{0,18}(引き?下げ|下方|引き?上げ|変更)|レーティング|投資判断|格下げ|格上げ|アナリスト評価"),
+    (90, r"大量保有|変更報告書|保有減少|保有増加|保有割合"),
+    (80, r"下方修正|上方修正|業績予想|減配|増配|自社株買い|自己株式|公募増資|新株予約権|第三者割当|特別損失|不祥事|行政処分|不正アクセス"),
+    (60, r"決算|営業利益|経常利益|最終利益|株式分割|TOB|M&A|提携"),
+)
+
+
+def is_static_noise_news(title: str, source: str = "") -> bool:
+    """Return True if a headline represents a static company profile/reference page
+    rather than a genuine news event (e.g. Yahoo! Finance static profile/shareholder perks).
+    """
+    norm = re.sub(r"\s+", " ", title).strip()
+    if not norm:
+        return True
+    for pat in STATIC_NOISE_PATTERNS:
+        if re.search(pat, norm, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def _news_priority_score(title: str) -> int:
+    """Assign higher priority scores to analyst ratings, target-price revisions,
+    large-shareholding reports, and corporate disclosures.
+    """
+    best = 10
+    for weight, pat in PRIORITY_EVENT_PATTERNS:
+        if re.search(pat, title, flags=re.IGNORECASE):
+            best = max(best, weight)
+    return best
+
+
+def _build_search_aliases(code: str, name: str) -> list[str]:
+    """Generate clean search aliases from JPX master names (e.g. full-width -> half-width,
+    'リガク・ホールディングス' -> ['リガク・ホールディングス', 'リガクHD', 'リガク'],
+    '日東紡績' -> ['日東紡績', '日東紡']).
+    """
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKC", str(name or "")).strip()
+    clean = re.sub(r"[（(].*?[)）]", "", raw).strip()
+    clean = re.sub(r"^(株式会社|\(株\))|(株式会社|\(株\))$", "", clean).strip()
+
+    aliases: list[str] = []
+    if clean and clean != code:
+        aliases.append(clean)
+
+    # Expand common Japanese corporate suffixes used in analyst headlines
+    if "ホールディングス" in clean:
+        base = re.sub(r"[・･\s]*ホールディングス$", "", clean).strip()
+        if base:
+            aliases.append(f"{base}HD")
+            if len(base) >= 3:
+                aliases.append(base)
+    elif "グループ" in clean:
+        base = re.sub(r"[・･\s]*グループ$", "", clean).strip()
+        if len(base) >= 3:
+            aliases.append(base)
+    else:
+        # Common short stem (e.g. 日東紡績 -> 日東紡)
+        for suffix in ("紡績", "製作所", "工業", "製薬", "銀行", "証券", "電機", "重工業", "化学"):
+            if clean.endswith(suffix) and len(clean) > len(suffix):
+                stem = clean[: -len(suffix)]
+                if len(stem) >= 2 and suffix == "紡績":
+                    aliases.append(f"{stem}紡")
+                elif len(stem) >= 3:
+                    aliases.append(stem)
+
+    # Deduplicate preserving order
+    deduped: list[str] = []
+    for a in aliases:
+        if a and a not in deduped:
+            deduped.append(a)
+    return deduped
+
+
+def _is_relevant_to_company(title: str, code: str, aliases: list[str]) -> bool:
+    """Ensure the headline actually refers to the target company rather than an unrelated
+    company or coincidental number match (e.g. '3110円' matching ticker '3110').
+    """
+    import unicodedata
+
+    norm = unicodedata.normalize("NFKC", title).strip()
+    norm_lower = norm.lower()
+    code_norm = unicodedata.normalize("NFKC", str(code)).strip().upper()
+
+    # Check if any company alias appears in the title
+    has_alias = any(a.lower() in norm_lower for a in aliases if len(a) >= 2)
+
+    # Check explicit ticker code mention (not followed by price/quantity units like 円/人/台/%)
+    code_match = bool(
+        re.search(
+            rf"(?<![0-9A-Za-z]){re.escape(code_norm)}(?![0-9A-Za-z]|円|万|億|兆|%|％|人|名|社|台|個|件|日|月|年|時|分)",
+            norm.upper(),
+        )
+    )
+
+    if not has_alias and not code_match:
+        return False
+
+    # If the title explicitly cites another 4-char TSE code in brackets (e.g. <7318>, 【7318】)
+    # without mentioning our own alias or code, reject it as another company's filing.
+    bracket_codes = re.findall(r"[【<＜\(]([0-9]{3}[0-9A-Z])[】>＞\)]", norm.upper())
+    if bracket_codes and code_norm not in bracket_codes and not has_alias:
+        return False
+
+    return True
+
+
+def _canonical_title_key(title: str) -> str:
+    """Normalize headline text for cross-source deduplication."""
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", title).strip()
+    # Strip trailing " - MediaName" suffix commonly appended by Google News RSS
+    t = re.sub(r"\s*[-－]\s*[^-－]{2,30}$", "", t)
+    t = re.sub(r"[〔\[【\(].*?[〕\]】\)]", "", t)
+    t = re.sub(r"[\s　・･、。,.!?！？「」『』\"']+", "", t).lower()
+    return t[:45]
+
+
+def _fetch_single_google_rss(
+    query: str,
+    *,
+    timeout: int = 15,
+    max_retries: int = 2,
+) -> tuple[list[tuple[str, str, str, str]], str | None]:
+    rss_url = f"https://news.google.com/rss/search?q={quote(query)}&hl=ja&gl=JP&ceid=JP:ja"
+    last_err: str | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(rss_url, timeout=timeout, headers=DEFAULT_HEADERS)
+            if resp.status_code == 429:
+                last_err = f"HTTP 429 Too Many Requests for query={query[:40]}"
+                if attempt < max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                return [], last_err
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
+            rows: list[tuple[str, str, str, str]] = []
+            for item in root.findall("./channel/item"):
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub_raw = (item.findtext("pubDate") or "").strip()
+                source_el = item.find("source")
+                src_name = (
+                    source_el.text.strip()
+                    if (source_el is not None and source_el.text)
+                    else "google_news"
+                )
+                if title:
+                    rows.append((title, link, pub_raw, src_name))
+            return rows, None
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < max_retries:
+                time.sleep(1.0 * (attempt + 1))
+    return [], last_err
+
+
 def fetch_google_news_rss(
     code: str,
     name: str,
@@ -237,53 +420,82 @@ def fetch_google_news_rss(
     max_items: int = 8,
     as_of_date: str | None = None,
 ) -> tuple[list[NewsItem], list[str]]:
-    """Fetch recent Japanese stock news headlines via Google News RSS."""
+    """Fetch recent Japanese stock news headlines via Google News RSS with:
+    - Company alias expansion (e.g. full-width -> half-width, ホールディングス -> HD),
+    - Two-pass search prioritizing analyst ratings/target-price revisions & large-holder reports,
+    - Static profile/reference page filtering (Yahoo! Finance 企業情報/株主優待 etc.),
+    - Strict date-window gating (no future leakage relative to `as_of_date`) and deduplication.
+    """
     warnings_list: list[str] = []
     ref_dt = pd.Timestamp(as_of_date) if as_of_date else pd.Timestamp.now()
-    cutoff = ref_dt - timedelta(days=lookback_days)
+    ref_end = ref_dt.normalize() + timedelta(days=1) - timedelta(seconds=1)
+    cutoff = ref_dt.normalize() - timedelta(days=lookback_days)
 
-    clean_name = re.sub(r"[（(].*?[)）]", "", name).strip()
-    query = f'"{clean_name}" OR {code} 株' if clean_name and clean_name != code else f"{code} 株"
-    rss_url = f"https://news.google.com/rss/search?q={quote(query)}&hl=ja&gl=JP&ceid=JP:ja"
+    aliases = _build_search_aliases(code, name)
+    entity_terms = [f'"{a}"' for a in aliases[:3]] + [str(code)]
+    entity_expr = "(" + " OR ".join(entity_terms) + ")"
+    when_clause = f"when:{max(lookback_days, 7)}d"
 
-    try:
-        resp = requests.get(rss_url, timeout=15, headers=DEFAULT_HEADERS)
-        resp.raise_for_status()
-        root = ET.fromstring(resp.content)
-    except Exception as exc:
-        warnings_list.append(f"Google News RSS fetch failed ({exc})")
-        return [], warnings_list
+    # Pass 1: High-signal analyst ratings, target-price revisions, large-holder filings, earnings
+    priority_query = (
+        f"{entity_expr} "
+        "(目標株価 OR レーティング OR 格下げ OR 格上げ OR アナリスト OR 大量保有 OR 変更報告書 OR 下方修正 OR 増資) "
+        f"{when_clause}"
+    )
+    # Pass 2: General stock news within lookback window
+    general_query = f"{entity_expr} 株 {when_clause}"
 
-    items: list[NewsItem] = []
-    seen_titles: set[str] = set()
-    for item in root.findall("./channel/item"):
-        title = (item.findtext("title") or "").strip()
-        link = (item.findtext("link") or "").strip()
-        pub_raw = (item.findtext("pubDate") or "").strip()
-        source_el = item.find("source")
-        src_name = source_el.text.strip() if (source_el is not None and source_el.text) else "google_news"
-        if not title:
+    raw_rows: list[tuple[str, str, str, str]] = []
+    for q_idx, query in enumerate((priority_query, general_query)):
+        if q_idx > 0:
+            time.sleep(0.6)
+        rows, err = _fetch_single_google_rss(query)
+        if err:
+            warnings_list.append(f"Google News RSS pass{q_idx + 1} warning ({err})")
+        raw_rows.extend(rows)
+
+    scored_items: list[tuple[int, float, NewsItem]] = []
+    seen_keys: set[str] = set()
+
+    for title, link, pub_raw, src_name in raw_rows:
+        if is_static_noise_news(title, src_name):
             continue
-        norm_title = re.sub(r"\s+", " ", title)
-        if norm_title in seen_titles:
+        if not _is_relevant_to_company(title, code, aliases):
+            continue
+
+        norm_title = re.sub(r"\s+", " ", title).strip()
+        canon_key = _canonical_title_key(norm_title)
+        if canon_key in seen_keys or norm_title in seen_keys:
             continue
 
         pub_str = pub_raw
+        pub_ts_val = 0.0
         try:
             dt = parsedate_to_datetime(pub_raw)
             if dt.tzinfo is not None:
                 dt = dt.replace(tzinfo=None)
-            if pd.Timestamp(dt) < cutoff:
+            ts = pd.Timestamp(dt)
+            if ts < cutoff or (as_of_date is not None and ts > ref_end):
                 continue
             pub_str = dt.strftime("%Y-%m-%d %H:%M")
+            pub_ts_val = ts.timestamp()
         except Exception:
             pass
 
-        seen_titles.add(norm_title)
-        items.append(NewsItem(published_at=pub_str, title=title, url=link, source=src_name))
-        if len(items) >= max_items:
-            break
+        seen_keys.add(canon_key)
+        seen_keys.add(norm_title)
+        prio = _news_priority_score(norm_title)
+        scored_items.append(
+            (
+                prio,
+                pub_ts_val,
+                NewsItem(published_at=pub_str, title=norm_title, url=link, source=src_name),
+            )
+        )
 
+    # Sort by priority (analyst ratings / holder filings first), then most recent timestamp
+    scored_items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    items = [item for _, _, item in scored_items[:max_items]]
     return items, warnings_list
 
 
