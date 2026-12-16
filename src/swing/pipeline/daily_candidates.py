@@ -173,6 +173,7 @@ def extract_daily_candidates(
     import json as _json
 
     lgbm_sig_payload = {
+        "target_mode": cfg.target.mode,
         "task_type": model.task_type,
         "half_life": model.time_decay_half_life_days,
         "use_early_stopping": model.use_early_stopping,
@@ -265,11 +266,11 @@ def extract_daily_candidates(
     except Exception as exc:
         logger.debug("Could not persist live_oos_score_history cache: %s", exc)
 
-    # Apply overheat, volatility cap & Nikkei crash regime filter (causal)
+    # Apply overheat, volatility cap & Nikkei/VIX crash regime filter (causal)
     if cfg.overheat_filter.enabled:
         f_cols = [
             c
-            for c in ("date", "code", "sma_dev_20", "rsi_14", "nikkei_sma_dev_20", "atr_pct_14")
+            for c in ("date", "code", "sma_dev_20", "rsi_14", "nikkei_sma_dev_20", "atr_pct_14", "vix_level_norm")
             if c in recent_panel.columns
         ]
         merged = recent_scores.merge(recent_panel[f_cols], on=["date", "code"], how="left")
@@ -282,6 +283,8 @@ def extract_daily_candidates(
             keep &= merged["nikkei_sma_dev_20"].fillna(0.0) >= cfg.overheat_filter.min_nikkei_sma_dev_20
         if cfg.overheat_filter.max_atr_pct_14 is not None and "atr_pct_14" in merged.columns:
             keep &= merged["atr_pct_14"].fillna(0.0) <= float(cfg.overheat_filter.max_atr_pct_14)
+        if cfg.overheat_filter.max_vix_level is not None and "vix_level_norm" in merged.columns:
+            keep &= merged["vix_level_norm"].fillna(0.0) <= (float(cfg.overheat_filter.max_vix_level) / 20.0)
         filtered_scores = merged[["date", "code", "score"]].copy()
         filtered_scores.loc[~keep, "score"] = 0.0
     else:
@@ -329,12 +332,29 @@ def extract_daily_candidates(
 
     passed = eligible[eligible["passed_dynamic_threshold"].fillna(False)]
     top_k = int(cfg.portfolio.top_k_candidates_per_day)
+    sec_cap = cfg.portfolio.max_positions_per_sector
+
+    def _select_diversified(df_in: pd.DataFrame, limit: int) -> pd.DataFrame:
+        if df_in.empty or sec_cap is None or sec_cap <= 0:
+            return df_in.head(limit)
+        picked_idx: list[int] = []
+        sec_counts: dict[str, int] = {}
+        for idx_i, row_s in df_in.iterrows():
+            sec = str(row_s.get("sector33") or "").strip()
+            if sec and sec != "-":
+                if sec_counts.get(sec, 0) >= int(sec_cap):
+                    continue
+                sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            picked_idx.append(idx_i)
+            if len(picked_idx) >= limit:
+                break
+        return df_in.loc[picked_idx]
 
     if len(passed) > 0:
-        chosen = passed.head(top_k)
+        chosen = _select_diversified(passed, top_k)
         selection_mode = "strict_threshold"
     elif preview_top_n is not None and preview_top_n > 0:
-        chosen = eligible.head(int(preview_top_n))
+        chosen = _select_diversified(eligible, int(preview_top_n))
         selection_mode = f"preview_top_{preview_top_n}"
     else:
         chosen = passed

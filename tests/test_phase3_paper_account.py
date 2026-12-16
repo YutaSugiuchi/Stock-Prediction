@@ -171,3 +171,31 @@ def test_paper_account_gap_stop_loss_and_time_stop_and_3_position_cap(tmp_path: 
         assert "stop_loss_gap" in payload["embeds"][0]["fields"][2]["value"]
         assert "本日の定量ランキングTOP3" in payload["embeds"][0]["fields"][4]["name"]
         assert "ＣＫＤ" in payload["embeds"][0]["fields"][4]["value"]
+
+
+def test_paper_account_enforces_max_positions_per_sector(tmp_path: Path) -> None:
+    db_path = tmp_path / "paper_sec.sqlite3"
+    cfg = _cfg(500_000.0)
+    cfg.max_positions_per_sector = 1
+
+    with PaperAccountLedger(db_path) as ledger:
+        ledger.initialize(500_000.0)
+        ledger.queue_pending_orders(
+            "2026-12-01",
+            [
+                {"code": "6526", "name": "ソシオネクスト", "sector33": "電気機器", "score": 0.90, "atr_14": 20.0},
+                {"code": "6920", "name": "レーザーテック", "sector33": "電気機器", "score": 0.85, "atr_14": 20.0},
+                {"code": "7203", "name": "トヨタ", "sector33": "輸送用機器", "score": 0.80, "atr_14": 20.0},
+            ],
+        )
+        bars = {
+            c: {"open": 1000.0, "high": 1010.0, "low": 990.0, "close": 1005.0, "atr_14": 20.0}
+            for c in ("6526", "6920", "7203")
+        }
+        s1 = ledger.process_trading_day("2026-12-02", bars, cfg)
+        assert {o["code"] for o in s1.opened_today} == {"6526", "7203"}
+        skipped = ledger.conn.execute(
+            "SELECT code, status, status_note FROM pending_orders WHERE code = '6920'"
+        ).fetchone()
+        assert skipped["status"] == "skipped"
+        assert skipped["status_note"] == "sector_limit_reached"

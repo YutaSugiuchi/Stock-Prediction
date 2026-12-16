@@ -98,6 +98,7 @@ class PortfolioConfig:
     max_holding_days: int = 10
     top_k_candidates_per_day: int = 5
     min_score_threshold: float = 0.52
+    max_positions_per_sector: int | None = None
 
 
 @dataclass
@@ -115,6 +116,7 @@ class OverheatFilterConfig:
     max_rsi_14: float = 0.75
     min_nikkei_sma_dev_20: float = -0.04
     max_atr_pct_14: float | None = None
+    max_vix_level: float | None = None
 
 
 @dataclass

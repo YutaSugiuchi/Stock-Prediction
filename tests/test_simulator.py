@@ -270,3 +270,52 @@ def test_atr_wide_stop_and_volatility_adjusted_position_sizing() -> None:
         assert sh * entry <= 500_000.0 * 0.30 + 1e-6
 
 
+def test_max_positions_per_sector_prevents_sector_concentration() -> None:
+    """max_positions_per_sector=1 allows only 1 stock per JPX 33-sector concurrently
+    and fills the next highest-scoring stock from a different sector instead.
+    """
+    dates = pd.bdate_range("2025-01-06", periods=5)
+    rows = []
+    sectors = {"6526": "電気機器", "6920": "電気機器", "7203": "輸送用機器"}
+    for dt in dates:
+        for code, sec in sectors.items():
+            rows.append(
+                {
+                    "date": dt,
+                    "code": code,
+                    "open": 1000.0,
+                    "high": 1020.0,
+                    "low": 990.0,
+                    "close": 1010.0,
+                    "atr_14": 25.0,
+                    "in_universe": True,
+                    "entry_allowed_by_event": True,
+                    "sector33": sec,
+                }
+            )
+    market = pd.DataFrame(rows)
+    signals = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "6526", "score": 0.90},
+            {"date": dates[0], "code": "6920", "score": 0.85},
+            {"date": dates[0], "code": "7203", "score": 0.80},
+        ]
+    )
+    cfg = PortfolioConfig(
+        initial_capital_jpy=500_000.0,
+        max_positions=3,
+        max_position_pct=0.30,
+        max_positions_per_sector=1,
+        lot_size=1,
+        round_trip_cost_pct=0.003,
+        stop_loss_mode="fixed_pct",
+        stop_loss_pct=0.08,
+        take_profit_pct=0.20,
+        max_holding_days=3,
+        min_score_threshold=0.50,
+    )
+    sim = run_portfolio_simulation(market, signals, cfg)
+    filled_codes = set(sim.trades["code"].astype(str).tolist())
+    assert filled_codes == {"6526", "7203"}
+
+

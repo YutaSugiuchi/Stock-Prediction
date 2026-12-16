@@ -73,6 +73,7 @@ portfolio:
   initial_capital_jpy: 500000.0       # 300000.0 等に変更可能 (30万円でもADOPT再現済み)
   max_positions: 3
   max_position_pct: 0.30              # 総資産の30%上限 (現金10%クッションでDD<=20%厳守)
+  max_positions_per_sector: 1         # 同一33業種の同時保有上限 (セクター集中リスク防止)
   lot_size: 1                         # SBI S株想定: 1株単位
   round_trip_cost_pct: 0.003          # 往復0.3% (片道0.15%を不利に反映)
   stop_loss_mode: "atr_wide"          # "fixed_pct" | "atr" | "hybrid" | "atr_wide" (案C採用)
@@ -88,11 +89,11 @@ portfolio:
   trailing_atr_mult: null
   max_holding_days: 20                # 最大保有営業日数 (タイムストップ)
   top_k_candidates_per_day: 5         # 日次抽出上位銘柄数 (3〜5銘柄)
-  min_score_threshold: 0.50           # 動的閾値の下限フロア (Dynamic q=0.998併用)
+  min_score_threshold: 0.50           # 動的閾値の下限フロア (Dynamic q=0.995併用)
 
 dynamic_threshold:
   enabled: true
-  quantile: 0.998                     # 連続スコア化後の厳選閾値 (直近60営業日の上位0.2%)
+  quantile: 0.995                     # 因果的動的閾値 (直近60営業日の上位0.5%)
   lookback_days: 60
   min_floor_score: 0.50
 
@@ -100,15 +101,15 @@ overheat_filter:
   enabled: true
   max_sma_dev_20: 0.10                # 20日線乖離 > +10% の急騰過熱株を回避
   max_rsi_14: 0.75                    # RSI > 75 の買われ過ぎを回避
-  min_nikkei_sma_dev_20: -0.04        # 日経平均が20日線比-4%超の急落局面では新規買い停止
+  min_nikkei_sma_dev_20: 0.0          # 日経平均が20日線以上の順張り上昇トレンド時のみ新規買い (MaxDD<=20%厳守)
   max_atr_pct_14: 0.055               # ATR14/Close > 5.5% の超高ボラ銘柄を除外 (案C採用)
 
 models:
   lgbm:
     time_decay_half_life_days: 913.0  # 半減期 2.5年 (直近相場適応 + 10年暴落記憶)
     use_early_stopping: false         # Step 1修正: L2早期打ち切り(best_iteration_=1)によるスコア同率圧縮を解消
-    n_ensemble_seeds: 1               # 案1A採用 (マルチシード折衷案より高速かつ好成績)
-    n_estimators: 60
+    n_ensemble_seeds: 1               # 単一モデル100本 (TOP1同率0.3%, タイブレーク差0.7%の完全連続スコア)
+    n_estimators: 100
     learning_rate: 0.03
     num_leaves: 31
     max_depth: 5

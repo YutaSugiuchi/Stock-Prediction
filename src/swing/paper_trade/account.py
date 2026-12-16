@@ -306,6 +306,24 @@ class PaperAccountLedger:
                         (oid,),
                     )
                     continue
+                order_sector = str(order.get("sector33") or "").strip()
+                if (
+                    cfg.max_positions_per_sector is not None
+                    and cfg.max_positions_per_sector > 0
+                    and order_sector
+                    and order_sector != "-"
+                ):
+                    same_sec_cnt = sum(
+                        1
+                        for p in open_by_code.values()
+                        if str(p.get("sector33") or "").strip() == order_sector
+                    )
+                    if same_sec_cnt >= int(cfg.max_positions_per_sector):
+                        self.conn.execute(
+                            "UPDATE pending_orders SET status = 'skipped', status_note = 'sector_limit_reached' WHERE id = ?",
+                            (oid,),
+                        )
+                        continue
                 bar = daily_bars.get(code)
                 if bar is None or not np.isfinite(float(bar.get("open", np.nan))) or float(bar["open"]) <= 0:
                     self.conn.execute(

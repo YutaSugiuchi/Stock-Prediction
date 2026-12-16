@@ -24,6 +24,7 @@ class Position:
     trailing_active: bool = False
     entry_atr: float | None = None
     holding_days: int = 0
+    sector33: str = ""
 
 
 @dataclass
@@ -182,7 +183,7 @@ def run_portfolio_simulation(
     required_cols = ["code", "open", "high", "low", "close"]
     optional_cols = [
         c
-        for c in ("atr_14", "in_universe", "entry_allowed_by_event", "avg_turnover_20d")
+        for c in ("atr_14", "in_universe", "entry_allowed_by_event", "avg_turnover_20d", "sector33")
         if c in mdf_sub.columns
     ]
     cols_to_extract = required_cols + optional_cols
@@ -249,6 +250,17 @@ def run_portfolio_simulation(
                 bar = today_bars.get(code)
                 if bar is None:
                     continue
+                order_sector = str(order.get("sector33") or bar.get("sector33") or "").strip()
+                if (
+                    cfg.max_positions_per_sector is not None
+                    and cfg.max_positions_per_sector > 0
+                    and order_sector
+                ):
+                    same_sec_cnt = sum(
+                        1 for p in positions.values() if p.sector33 and p.sector33 == order_sector
+                    )
+                    if same_sec_cnt >= int(cfg.max_positions_per_sector):
+                        continue
                 open_px = float(bar["open"])
                 if not np.isfinite(open_px) or open_px <= 0:
                     continue
@@ -285,6 +297,7 @@ def run_portfolio_simulation(
                     trailing_active=False,
                     entry_atr=order.get("atr_14"),
                     holding_days=0,
+                    sector33=order_sector,
                 )
 
         # Clear yesterday's order queue (unfilled orders expire)
@@ -447,6 +460,7 @@ def run_portfolio_simulation(
                         "signal_date": today,
                         "score": score,
                         "atr_14": bar.get("atr_14"),
+                        "sector33": bar.get("sector33", ""),
                     }
                 )
                 if len(selected) >= cfg.top_k_candidates_per_day:
