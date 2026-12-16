@@ -199,3 +199,24 @@ def test_paper_account_enforces_max_positions_per_sector(tmp_path: Path) -> None
         ).fetchone()
         assert skipped["status"] == "skipped"
         assert skipped["status_note"] == "sector_limit_reached"
+
+
+def test_same_day_rerun_suppresses_duplicate_discord_notifications(tmp_path: Path) -> None:
+    """Running twice on the same trading date must neither double-fill nor resend Discord notifications."""
+    from scripts.run_daily_paper import should_skip_duplicate_notifications
+
+    db_path = tmp_path / "paper_idem.sqlite3"
+    cfg = _cfg(500_000.0)
+    with PaperAccountLedger(db_path) as ledger:
+        ledger.initialize(500_000.0)
+        bars = {"7203": {"open": 2000.0, "high": 2050.0, "low": 1990.0, "close": 2020.0, "atr_14": 40.0}}
+
+        s_first = ledger.process_trading_day("2026-12-15", bars, cfg)
+        assert s_first.already_processed is False
+        assert should_skip_duplicate_notifications(s_first.already_processed) is False
+
+        # Second invocation on the same trading date
+        s_second = ledger.process_trading_day("2026-12-15", bars, cfg)
+        assert s_second.already_processed is True
+        assert should_skip_duplicate_notifications(s_second.already_processed) is True
+        assert should_skip_duplicate_notifications(s_second.already_processed, force_notify=True) is False

@@ -290,5 +290,57 @@ def test_lgbm_multi_seed_ensemble_no_leakage_and_continuous_scores() -> None:
     assert preds["score"].nunique() >= len(test_df) * 0.5
 
 
+def test_dynamic_threshold_resets_on_fold_boundary_and_evicts_stale_days() -> None:
+    """Fold/model boundary must reset rolling score history so a lower-scale new fold
+    is never starved by a higher-scale previous fold, and inactive (score=0) days must
+    still expire old scores strictly after `lookback_days` trading days.
+    """
+    from src.swing.backtest.threshold import apply_causal_rolling_quantile_threshold
+
+    dates = pd.bdate_range("2026-01-05", periods=40)
+    rows = []
+    for i, d in enumerate(dates):
+        fold_id = 0 if i < 20 else 1
+        for s in range(10):
+            # Fold 0 outputs high scale [0.60 .. 0.69]; Fold 1 outputs lower scale [0.51 .. 0.56]
+            sc = (0.60 + 0.01 * s) if fold_id == 0 else (0.51 + 0.005 * s)
+            rows.append({"date": d, "code": f"{4000 + s}", "score": sc, "fold_id": fold_id, "in_universe": True})
+    df = pd.DataFrame(rows)
+
+    out = apply_causal_rolling_quantile_threshold(
+        df[["date", "code", "score", "fold_id"]],
+        df[["date", "code", "in_universe"]],
+        quantile=0.90,
+        lookback_days=20,
+        min_floor_score=0.50,
+    )
+    f1 = out[out["fold_id"] == 1]
+    assert f1["passed_dynamic_threshold"].sum() > 0
+    assert float(f1["dynamic_threshold"].max()) < 0.57  # Never dragged up to Fold 0's 0.68
+
+    # Calendar eviction check (single fold, inactive regime days in between)
+    rows2 = []
+    for i, d in enumerate(dates):
+        for s in range(10):
+            if i < 5:
+                sc = 0.65 + 0.01 * s  # High scores early
+            elif i < 20:
+                sc = 0.0              # Inactive regime (e.g. Nikkei < 20d SMA) for 15 trading days
+            else:
+                sc = 0.52 + 0.005 * s  # Active again > lookback_days=10 later
+            rows2.append({"date": d, "code": f"{5000 + s}", "score": sc, "in_universe": True})
+    df2 = pd.DataFrame(rows2)
+    out2 = apply_causal_rolling_quantile_threshold(
+        df2[["date", "code", "score"]],
+        df2[["date", "code", "in_universe"]],
+        quantile=0.90,
+        lookback_days=10,
+        min_floor_score=0.50,
+    )
+    late = out2[out2["date"] >= dates[20]]
+    assert late["passed_dynamic_threshold"].sum() > 0
+    assert float(late["dynamic_threshold"].max()) < 0.58  # Early 0.65+ scores expired cleanly
+
+
 
 

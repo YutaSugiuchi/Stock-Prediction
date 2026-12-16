@@ -99,6 +99,7 @@ class PortfolioConfig:
     top_k_candidates_per_day: int = 5
     min_score_threshold: float = 0.52
     max_positions_per_sector: int | None = None
+    exit_execution_mode: str = "intraday"  # "intraday" | "close_to_next_open" (SBI S-kabu delayed exit)
 
 
 @dataclass

@@ -28,6 +28,13 @@ from src.swing.veto.news_fetcher import fetch_company_intel, fetch_jpx_upcoming_
 logger = logging.getLogger(__name__)
 
 
+def should_skip_duplicate_notifications(already_processed: bool, *, force_notify: bool = False) -> bool:
+    """Return True when the trading date was already processed and duplicate Discord
+    candidate / daily-report notifications must be suppressed for idempotency.
+    """
+    return bool(already_processed) and not bool(force_notify)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Phase 3 Daily Runner: Market Update -> Paper Account Fill/Exit -> Phase 2 Veto & Buy Alerts -> Daily Account Report."
@@ -41,6 +48,7 @@ def main() -> None:
     parser.add_argument("--skip-jpx-earnings", action="store_true", help="Skip JPX upcoming earnings schedule fetch.")
     parser.add_argument("--provider", default=None, choices=["gemini", "openai", "rule_only"], help="Override LLM provider.")
     parser.add_argument("--ignore-holiday-check", action="store_true", help="Run even on weekends/holidays (for manual tests).")
+    parser.add_argument("--force-notify", action="store_true", help="Allow Discord notifications even if today was already processed.")
     parser.add_argument("--dry-run", action="store_true", help="Do not POST to Discord; save reports & charts locally.")
     args = parser.parse_args()
 
@@ -105,7 +113,7 @@ def main() -> None:
             cfg=cfg.portfolio,
         )
         logger.info(
-            "Paper Account [%s] | Equity=¥%s (%s / %+.2f%%) | Cash=¥%s | OpenPos=%d | Opened=%d | Closed=%d",
+            "Paper Account [%s] | Equity=¥%s (%s / %+.2f%%) | Cash=¥%s | OpenPos=%d | Opened=%d | Closed=%d%s",
             today_str,
             f"{day_summary.equity_jpy:,.0f}",
             f"{day_summary.total_pnl_jpy:+,.0f}",
@@ -114,7 +122,17 @@ def main() -> None:
             len(day_summary.open_positions),
             len(day_summary.opened_today),
             len(day_summary.closed_today),
+            " [ALREADY_PROCESSED]" if day_summary.already_processed else "",
         )
+
+        if should_skip_duplicate_notifications(day_summary.already_processed, force_notify=args.force_notify):
+            logger.info(
+                "Trading date %s was already processed; skipping duplicate Phase 2 Veto / Discord notifications "
+                "(use --force-notify to override).",
+                today_str,
+            )
+            ledger.export_csv_snapshots(export_dir)
+            return
 
         # Re-size candidate recommendations against the freshly updated end-of-day equity
         updated_equity = day_summary.equity_jpy

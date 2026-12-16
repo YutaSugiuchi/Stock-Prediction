@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 
 from src.swing.config import DataConfig
 from src.swing.data.provider import MarketDataProvider
-from src.swing.data.sanitizer import OHLCV_COLUMNS, sanitize_ohlcv
+from src.swing.data.sanitizer import OHLCV_COLUMNS, sanitize_benchmark_series, sanitize_ohlcv
 from src.swing.data.storage import cache_exists, load_dataframe, save_dataframe
 from src.swing.data.universe import parse_jpx_listed_excel
 
@@ -41,16 +41,25 @@ def align_benchmarks_to_jp_calendar(
     base = pd.DataFrame({"date": jp_dates})
 
     us_set = set(us_shifted_keys)
+    # Volatility/yield series (e.g. VIX, US10Y) can legitimately move >35% in crises;
+    # apply split/bad-tick spike sanitization to equity indices & FX price-level series.
+    skip_spike_keys = {"vix", "us10y"}
     for name, series in raw_series.items():
         if series is None or series.empty:
             base[f"{name}_close"] = np.nan
             continue
-        s = series.dropna().copy()
-        idx = pd.to_datetime(s.index)
-        if getattr(idx, "tz", None) is not None:
-            idx = idx.tz_localize(None)
-        s.index = idx.normalize()
-        s = s[~s.index.duplicated(keep="last")].sort_index()
+        if name not in skip_spike_keys:
+            s = sanitize_benchmark_series(series, max_abs_daily_return=0.35)
+        else:
+            s = series.dropna().copy()
+            idx = pd.to_datetime(s.index)
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_localize(None)
+            s.index = idx.normalize()
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+        if s.empty:
+            base[f"{name}_close"] = np.nan
+            continue
         rhs = pd.DataFrame({"obs_date": s.index, f"{name}_close": s.to_numpy(dtype=float)})
 
         merged = pd.merge_asof(

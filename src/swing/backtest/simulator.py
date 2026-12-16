@@ -25,6 +25,7 @@ class Position:
     entry_atr: float | None = None
     holding_days: int = 0
     sector33: str = ""
+    pending_exit_reason: str | None = None
 
 
 @dataclass
@@ -229,6 +230,49 @@ def run_portfolio_simulation(
         today_bars = daily_market.get(today, {})
 
         # ------------------------------------------------------------------
+        # 0) Execute pending next-open sell orders (close_to_next_open / SBI S-kabu mode)
+        #    Queued after PREVIOUS trading day's close -> filled at TODAY'S OPEN - half_cost.
+        # ------------------------------------------------------------------
+        if cfg.exit_execution_mode == "close_to_next_open":
+            for code, pos in list(positions.items()):
+                if pos.pending_exit_reason is None:
+                    continue
+                bar = today_bars.get(code)
+                if bar is None:
+                    continue
+                open_px = float(bar["open"])
+                if not np.isfinite(open_px) or open_px <= 0:
+                    continue
+                positions.pop(code)
+                exec_sell_px = open_px * (1.0 - half_cost)
+                gross_entry = pos.shares * pos.entry_price
+                net_exit = pos.shares * exec_sell_px
+                pnl_jpy = net_exit - gross_entry
+                pnl_pct = (exec_sell_px / pos.entry_price) - 1.0
+                cash += net_exit
+                trades.append(
+                    {
+                        "code": pos.code,
+                        "signal_date": pos.signal_date,
+                        "entry_date": pos.entry_date,
+                        "exit_date": today,
+                        "signal_score": pos.signal_score,
+                        "shares": pos.shares,
+                        "raw_entry_open": pos.raw_entry_open,
+                        "entry_price": pos.entry_price,
+                        "exit_price": exec_sell_px,
+                        "stop_price": pos.stop_price,
+                        "take_profit_price": pos.take_profit_price,
+                        "gross_entry_value": gross_entry,
+                        "net_exit_value": net_exit,
+                        "pnl_jpy": pnl_jpy,
+                        "pnl_pct": pnl_pct,
+                        "holding_days": pos.holding_days,
+                        "exit_reason": pos.pending_exit_reason,
+                    }
+                )
+
+        # ------------------------------------------------------------------
         # 1) Execute pending buy orders queued after PREVIOUS trading day's close
         #    Strictly filled at TODAY'S OPEN + adverse half-cost.
         # ------------------------------------------------------------------
@@ -328,38 +372,52 @@ def run_portfolio_simulation(
             exit_raw_px: float | None = None
             exit_reason: str | None = None
 
-            # (A) Stop-loss / Trailing-stop check (uses stop_price active BEFORE today's bar)
             stop_tag = "trailing_stop" if pos.trailing_active else "stop_loss"
-            if (not is_entry_day) and (open_px <= pos.stop_price):
-                # Gap-down through stop-loss fills at open
-                exit_raw_px = open_px
-                exit_reason = f"{stop_tag}_gap"
-            elif low_px <= pos.stop_price:
-                exit_raw_px = pos.stop_price
-                exit_reason = stop_tag
 
-            # (B) Take-profit check (only if stop-loss was not triggered)
-            elif pos.take_profit_price is not None:
-                if (not is_entry_day) and (open_px >= pos.take_profit_price):
+            if cfg.exit_execution_mode == "close_to_next_open":
+                # SBI S-kabu realistic mode: stop/trailing/time-stop checked at CLOSE,
+                # then queued for market-on-open execution on the NEXT trading day.
+                if is_last_day:
+                    exit_raw_px = close_px
+                    exit_reason = "end_of_test"
+                elif close_px <= pos.stop_price:
+                    pos.pending_exit_reason = f"{stop_tag}_next_open"
+                elif pos.take_profit_price is not None and close_px >= pos.take_profit_price:
+                    pos.pending_exit_reason = "take_profit_next_open"
+                elif pos.holding_days >= cfg.max_holding_days:
+                    pos.pending_exit_reason = "time_stop_next_open"
+            else:
+                # Standard intraday stop-loss / trailing-stop check (uses stop_price active BEFORE today's bar)
+                if (not is_entry_day) and (open_px <= pos.stop_price):
+                    # Gap-down through stop-loss fills at open
                     exit_raw_px = open_px
-                    exit_reason = "take_profit_gap"
-                elif high_px >= pos.take_profit_price:
-                    exit_raw_px = pos.take_profit_price
-                    exit_reason = "take_profit"
+                    exit_reason = f"{stop_tag}_gap"
+                elif low_px <= pos.stop_price:
+                    exit_raw_px = pos.stop_price
+                    exit_reason = stop_tag
 
-            # (C) Time-stop exit at market close
-            if exit_raw_px is None and pos.holding_days >= cfg.max_holding_days:
-                exit_raw_px = close_px
-                exit_reason = "time_stop"
+                # (B) Take-profit check (only if stop-loss was not triggered)
+                elif pos.take_profit_price is not None:
+                    if (not is_entry_day) and (open_px >= pos.take_profit_price):
+                        exit_raw_px = open_px
+                        exit_reason = "take_profit_gap"
+                    elif high_px >= pos.take_profit_price:
+                        exit_raw_px = pos.take_profit_price
+                        exit_reason = "take_profit"
 
-            # (D) End of simulation force close for clean accounting
-            if exit_raw_px is None and is_last_day:
-                exit_raw_px = close_px
-                exit_reason = "end_of_test"
+                # (C) Time-stop exit at market close
+                if exit_raw_px is None and pos.holding_days >= cfg.max_holding_days:
+                    exit_raw_px = close_px
+                    exit_reason = "time_stop"
+
+                # (D) End of simulation force close for clean accounting
+                if exit_raw_px is None and is_last_day:
+                    exit_raw_px = close_px
+                    exit_reason = "end_of_test"
 
             if exit_raw_px is not None and exit_reason is not None:
                 to_close.append((code, exit_raw_px, exit_reason))
-            elif cfg.enable_trailing_stop:
+            elif pos.pending_exit_reason is None and cfg.enable_trailing_stop:
                 # Strictly causal end-of-day trailing stop update for NEXT trading day
                 pos.peak_price = max(pos.peak_price, high_px)
                 gain_from_entry = (pos.peak_price / pos.entry_price) - 1.0

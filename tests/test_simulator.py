@@ -319,3 +319,72 @@ def test_max_positions_per_sector_prevents_sector_concentration() -> None:
     assert filled_codes == {"6526", "7203"}
 
 
+def test_benchmark_sanitizer_drops_1306_split_glitch_causally() -> None:
+    """Temporary 10:1 ETF split glitches (like 1306.T on 2026-03-30/31) are removed causally
+    and forward-filled from the last clean close, while legitimate VIX crisis spikes are preserved.
+    """
+    from src.swing.data.sanitizer import sanitize_benchmark_series
+    from src.swing.data.yfinance_provider import align_benchmarks_to_jp_calendar
+
+    dates = pd.DatetimeIndex(["2026-03-26", "2026-03-27", "2026-03-30", "2026-03-31", "2026-04-01"])
+    topix_dirty = pd.Series([382.6, 382.7, 37.64, 37.14, 389.2], index=dates)
+    vix_crisis = pd.Series([20.0, 22.0, 45.0, 42.0, 35.0], index=pd.DatetimeIndex(["2026-03-25", "2026-03-26", "2026-03-27", "2026-03-30", "2026-03-31"]))
+
+    cleaned = sanitize_benchmark_series(topix_dirty, max_abs_daily_return=0.35)
+    assert list(cleaned.index) == [pd.Timestamp("2026-03-26"), pd.Timestamp("2026-03-27"), pd.Timestamp("2026-04-01")]
+
+    aligned = align_benchmarks_to_jp_calendar(
+        raw_series={"topix_etf": topix_dirty, "vix": vix_crisis},
+        jp_trading_dates=dates,
+        us_shifted_keys=["vix"],
+    )
+    # 03-30 and 03-31 carry forward 382.7 (zero look-ahead) instead of 37.64/37.14
+    assert aligned.loc[pd.Timestamp("2026-03-30"), "topix_etf_close"] == pytest.approx(382.7)
+    assert aligned.loc[pd.Timestamp("2026-03-31"), "topix_etf_close"] == pytest.approx(382.7)
+    assert aligned.loc[pd.Timestamp("2026-04-01"), "topix_etf_close"] == pytest.approx(389.2)
+    # VIX +104% crisis spike (22 -> 45) is NOT dropped
+    assert aligned.loc[pd.Timestamp("2026-03-30"), "vix_close"] == pytest.approx(45.0)
+
+
+def test_close_to_next_open_skabu_exit_mode() -> None:
+    """In close_to_next_open (SBI S-kabu) mode:
+    - An intraday low dip below stop_price that recovers above stop_price at close does NOT exit.
+    - When close_px <= stop_price on day T, the exit executes at day T+1's OPEN - half_cost.
+    """
+    dates = pd.bdate_range("2025-02-03", periods=5)
+    market = pd.DataFrame(
+        [
+            {"date": dates[0], "code": "7203", "open": 1000, "high": 1010, "low": 990, "close": 1000, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 1: entry at open=1000 -> stop ~921.38. Low dips to 900 intraday, but close recovers to 960 -> HOLD
+            {"date": dates[1], "code": "7203", "open": 1000, "high": 1005, "low": 900, "close": 960, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 2: close drops to 910 <= stop -> queued for Day 3 open
+            {"date": dates[2], "code": "7203", "open": 950, "high": 955, "low": 905, "close": 910, "in_universe": True, "entry_allowed_by_event": True},
+            # Day 3: opens lower at 880 (overnight gap!) -> must fill at 880 * (1 - 0.0015)
+            {"date": dates[3], "code": "7203", "open": 880, "high": 920, "low": 875, "close": 915, "in_universe": True, "entry_allowed_by_event": True},
+            {"date": dates[4], "code": "7203", "open": 920, "high": 930, "low": 910, "close": 925, "in_universe": True, "entry_allowed_by_event": True},
+        ]
+    )
+    signals = pd.DataFrame([{"date": dates[0], "code": "7203", "score": 0.90}])
+    cfg = PortfolioConfig(
+        initial_capital_jpy=500_000.0,
+        max_positions=3,
+        max_position_pct=0.25,
+        lot_size=1,
+        round_trip_cost_pct=0.003,
+        stop_loss_mode="fixed_pct",
+        stop_loss_pct=0.08,
+        take_profit_pct=None,
+        enable_trailing_stop=False,
+        max_holding_days=10,
+        min_score_threshold=0.50,
+        exit_execution_mode="close_to_next_open",
+    )
+    sim = run_portfolio_simulation(market, signals, cfg)
+    assert len(sim.trades) == 1
+    tr = sim.trades.iloc[0]
+    assert tr["entry_date"] == dates[1]
+    assert tr["exit_date"] == dates[3]
+    assert tr["exit_reason"] == "stop_loss_next_open"
+    assert tr["exit_price"] == pytest.approx(880.0 * (1.0 - 0.0015))
+
+

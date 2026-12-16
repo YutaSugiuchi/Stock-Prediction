@@ -82,3 +82,47 @@ def sanitize_ohlcv(
         out = out[counts >= min_valid_history_days].copy()
 
     return out.reset_index(drop=True)
+
+
+def sanitize_benchmark_series(
+    series: pd.Series,
+    *,
+    max_abs_daily_return: float = 0.35,
+) -> pd.Series:
+    """Strictly causal spike filter for price-level benchmark series (e.g. Nikkei, TOPIX ETF, FX).
+
+    Drops observations that jump by more than `max_abs_daily_return` relative to the
+    most recent clean observation (such as temporary 10:1 Yahoo Finance split-adjustment
+    glitches on ETFs like 1306.T), without peeking at any future dates.
+    """
+    if series is None or series.empty:
+        return pd.Series(dtype=float)
+
+    s = pd.to_numeric(series, errors="coerce").dropna().copy()
+    if s.empty:
+        return pd.Series(dtype=float)
+
+    idx = pd.to_datetime(s.index, errors="coerce")
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    s.index = idx.normalize()
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    s = s[s > 0.0]
+    if s.empty or max_abs_daily_return is None or max_abs_daily_return <= 0:
+        return s
+
+    keep_mask = np.zeros(len(s), dtype=bool)
+    vals = s.to_numpy(dtype=float)
+    last_clean: float | None = None
+    for i, val in enumerate(vals):
+        if not np.isfinite(val) or val <= 0.0:
+            continue
+        if last_clean is None:
+            keep_mask[i] = True
+            last_clean = val
+            continue
+        rel_chg = abs((val / last_clean) - 1.0)
+        if rel_chg <= max_abs_daily_return:
+            keep_mask[i] = True
+            last_clean = val
+    return s.iloc[keep_mask]

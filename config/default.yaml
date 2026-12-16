@@ -72,7 +72,7 @@ walk_forward:
 portfolio:
   initial_capital_jpy: 500000.0       # 300000.0 等に変更可能 (30万円でもADOPT再現済み)
   max_positions: 3
-  max_position_pct: 0.30              # 総資産の30%上限 (現金10%クッションでDD<=20%厳守)
+  max_position_pct: 0.25              # 総資産の25%上限 (OOS上振れ・近傍リスクへの安全クッション)
   max_positions_per_sector: 1         # 同一33業種の同時保有上限 (セクター集中リスク防止)
   lot_size: 1                         # SBI S株想定: 1株単位
   round_trip_cost_pct: 0.003          # 往復0.3% (片道0.15%を不利に反映)
@@ -80,7 +80,7 @@ portfolio:
   stop_loss_pct: 0.08                 # -8% 逆指値下限
   stop_loss_max_pct: 0.12             # -12% 逆指値上限 (ATR連動時のキャップ)
   atr_stop_mult: 1.8                  # ATR倍率 (max(8%, ATR% * 1.8), 上限12%)
-  max_risk_per_trade_pct: 0.025       # 1トレード最大許容損失 = 総資産の2.5% (ボラ調整ポジションサイズ)
+  max_risk_per_trade_pct: 0.020       # 1トレード最大許容損失 = 総資産の2.0% (安全側固定)
   take_profit_pct: null               # トレーリングストップ運用時は上限なし
   atr_take_profit_mult: null
   enable_trailing_stop: true          # 因果的トレーリングストップ (翌営業日適用)
