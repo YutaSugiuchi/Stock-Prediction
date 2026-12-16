@@ -6,4 +6,5 @@ venv2/
 data/raw/
 data/processed/
 *.png
+data/paper_trade/reports/*.pdf
 .env

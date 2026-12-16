@@ -141,6 +141,7 @@ def main() -> None:
         run_dir = Path(cfg.phase2.output_dir) / today_str
         run_dir.mkdir(parents=True, exist_ok=True)
         passed_for_queue: list[dict] = []
+        veto_records: list[dict] = []
 
         if candidates:
             jpx_earnings_map = (
@@ -168,6 +169,20 @@ def main() -> None:
                     phase2_cfg=cfg.phase2,
                     earnings_cfg=cfg.earnings_filter,
                     provider_override=args.provider,
+                )
+                veto_records.append(
+                    {
+                        "code": cand.code,
+                        "name": cand.name,
+                        "score": cand.score,
+                        "veto": bool(decision.veto),
+                        "veto_category": decision.veto_category,
+                        "veto_reason": decision.veto_reason,
+                        "material_summary": decision.material_summary,
+                        "caution_flags": list(decision.caution_flags or []),
+                        "provider_used": decision.provider_used,
+                        "fallback_reason": decision.fallback_reason,
+                    }
                 )
                 if decision.fallback_reason:
                     logger.warning(
@@ -226,9 +241,26 @@ def main() -> None:
         # 5) Export CSV snapshots for easy inspection
         ledger.export_csv_snapshots(export_dir)
 
-        # 6) Send daily end-of-day paper account report to Discord
+        # 6) Render daily PDF report & send end-of-day paper account report to Discord
         pending_next = ledger.get_pending_orders(signal_date=today_str)
         if cfg.phase3.send_daily_report:
+            pdf_path: Path | None = None
+            try:
+                from src.swing.paper_trade.pdf_report import render_daily_pdf_report
+
+                snapshots_df = pd.read_sql_query("SELECT * FROM daily_snapshots ORDER BY date", ledger.conn)
+                pdf_path = render_daily_pdf_report(
+                    summary=day_summary,
+                    pending_next_day=pending_next,
+                    output_path=export_dir / "reports" / f"daily_report_{today_str}.pdf",
+                    scan_meta=meta,
+                    snapshots_df=snapshots_df,
+                    veto_records=veto_records,
+                    max_holding_days=cfg.portfolio.max_holding_days,
+                )
+            except Exception as exc:
+                logger.warning("Failed to render daily PDF report (sending text report without PDF): %s", exc)
+
             send_daily_paper_report(
                 summary=day_summary,
                 pending_next_day=pending_next,
@@ -236,6 +268,7 @@ def main() -> None:
                 scan_meta=meta,
                 dry_run=args.dry_run,
                 output_dir=export_dir / "reports",
+                pdf_path=pdf_path,
             )
 
 

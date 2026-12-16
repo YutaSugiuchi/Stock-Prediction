@@ -20,6 +20,7 @@ def build_daily_paper_report_payload(
     *,
     max_holding_days: int = 20,
     scan_meta: dict[str, Any] | None = None,
+    has_pdf_attachment: bool = False,
 ) -> dict[str, Any]:
     """Build a Discord Webhook Embed payload summarizing the daily virtual paper account."""
     color = 0x2ECC71 if summary.total_pnl_jpy >= 0 else 0xE74C3C
@@ -84,27 +85,44 @@ def build_daily_paper_report_payload(
         q = float(scan_meta.get("quantile", 0.995))
         nk_dev = scan_meta.get("nikkei_sma_dev_20_pct")
         nk_str = f" | 日経20日乖離: `{nk_dev:+.1f}%`" if nk_dev is not None else ""
+        regime_blocked = bool(scan_meta.get("regime_blocked", False))
+        regime_reason = str(scan_meta.get("regime_block_reason") or "").strip()
+        min_nk = float(scan_meta.get("min_nikkei_sma_dev_20_pct", 0.0))
+
         header = f"対象: `{u_cnt}`銘柄（フィルター後 `{e_cnt}`） | 合格ライン(q={q:.3f}): `{th:.4f}`{nk_str}"
         top3 = scan_meta.get("top_ranked_preview") or []
         if top3:
             rank_lines = [header]
+            if regime_blocked:
+                reason_txt = regime_reason or f"日経20日乖離が基準({min_nk:+.1f}%)未満"
+                rank_lines.append(f"⏸️ {reason_txt} のため新規見送り（以下はモデル生スコア参考TOP3）")
             for idx, item in enumerate(top3[:3], start=1):
                 gap = float(item["gap_to_threshold"])
-                badge = "✅合格" if item.get("passed") else f"ラインまで `{gap:+.4f}`"
+                is_ref = bool(item.get("reference_only", False)) or regime_blocked
+                if is_ref:
+                    badge = f"参考:基準超 `{gap:+.4f}` / 見送り" if gap >= 0.0 else f"参考:ラインまで `{gap:+.4f}`"
+                else:
+                    badge = "✅合格" if item.get("passed") else f"ラインまで `{gap:+.4f}`"
+                atr_val = item.get("atr_pct_14")
+                atr_str = f" / ATR `{float(atr_val):.1f}%`" if atr_val is not None else ""
                 rank_lines.append(
-                    f"{idx}. **{item['name']} (`{item['code']}`)** `{item['score']:.4f}` ({badge} / 終値 ¥{item['latest_close']:,.0f})"
+                    f"{idx}. **{item['name']} (`{item['code']}`)** `{item['score']:.4f}` ({badge} / 終値 ¥{item['latest_close']:,.0f}{atr_str})"
                 )
             rank_val = "\n".join(rank_lines)
         else:
             rank_val = f"{header}\n本日はフィルター通過対象なし（急落レジーム回避または該当なし）"
         fields.append({"name": "🔎 本日の定量ランキングTOP3（参考）", "value": rank_val[:1000], "inline": False})
 
+    footer_text = "JP Swing AI — Phase 3 Paper Trading Virtual Account (SQLite)"
+    if has_pdf_attachment:
+        footer_text += " | 📎 詳細分析PDFを添付"
+
     embed: dict[str, Any] = {
         "title": f"📒 仮想口座 日次レポート ({summary.trading_date})",
         "description": f"ペーパートレード仮想口座（初期資金 ¥{summary.initial_capital_jpy:,.0f} / S株1株単位・往復コスト0.3%反映）",
         "color": color,
         "fields": fields,
-        "footer": {"text": "JP Swing AI — Phase 3 Paper Trading Virtual Account (SQLite)"},
+        "footer": {"text": footer_text},
     }
     return {
         "username": "JP Swing AI Paper Account",
@@ -121,12 +139,17 @@ def send_daily_paper_report(
     webhook_url: str | None = None,
     dry_run: bool = False,
     output_dir: Path | None = None,
+    pdf_path: Path | None = None,
 ) -> dict[str, Any]:
+    pdf_file = Path(pdf_path) if pdf_path is not None else None
+    has_pdf = bool(pdf_file is not None and pdf_file.exists())
+
     payload = build_daily_paper_report_payload(
         summary=summary,
         pending_next_day=pending_next_day,
         max_holding_days=max_holding_days,
         scan_meta=scan_meta,
+        has_pdf_attachment=has_pdf,
     )
 
     if output_dir is not None:
@@ -145,20 +168,38 @@ def send_daily_paper_report(
     if dry_run or not url:
         mode = "dry_run" if dry_run else "no_webhook_url"
         logger.info("Daily paper report Discord post skipped (%s); saved locally.", mode)
-        return {"sent": False, "mode": mode, "payload": payload}
+        return {
+            "sent": False,
+            "mode": mode,
+            "payload": payload,
+            "pdf_path": str(pdf_file) if has_pdf else None,
+        }
 
     for attempt in range(1, 4):
         try:
-            resp = requests.post(url, json=payload, timeout=20)
+            if has_pdf and pdf_file is not None:
+                with pdf_file.open("rb") as fh:
+                    resp = requests.post(
+                        url,
+                        data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                        files={"file": (pdf_file.name, fh, "application/pdf")},
+                        timeout=30,
+                    )
+            else:
+                resp = requests.post(url, json=payload, timeout=20)
             if resp.status_code == 429:
                 retry_after = float(resp.json().get("retry_after", 2.0))
                 time.sleep(min(retry_after, 10.0))
                 continue
             resp.raise_for_status()
-            logger.info("Daily paper report sent to Discord [HTTP %d]", resp.status_code)
-            return {"sent": True, "status_code": resp.status_code}
+            logger.info(
+                "Daily paper report sent to Discord [HTTP %d]%s",
+                resp.status_code,
+                f" with PDF ({pdf_file.name})" if has_pdf and pdf_file is not None else "",
+            )
+            return {"sent": True, "status_code": resp.status_code, "pdf_attached": has_pdf}
         except Exception as exc:
             logger.warning("Daily report send failed (attempt %d): %s", attempt, exc)
             time.sleep(1.5 * attempt)
 
-    return {"sent": False, "mode": "error"}
+    return {"sent": False, "mode": "error", "pdf_attached": False}

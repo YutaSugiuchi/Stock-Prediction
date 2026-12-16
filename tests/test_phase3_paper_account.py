@@ -220,3 +220,219 @@ def test_same_day_rerun_suppresses_duplicate_discord_notifications(tmp_path: Pat
         assert s_second.already_processed is True
         assert should_skip_duplicate_notifications(s_second.already_processed) is True
         assert should_skip_duplicate_notifications(s_second.already_processed, force_notify=True) is False
+
+
+def test_always_on_top3_preview_when_regime_blocked(tmp_path: Path) -> None:
+    """Even when Nikkei regime blocks new entries (eligible_count=0), TOP3 raw scores must be shown."""
+    db_path = tmp_path / "paper_regime.sqlite3"
+    cfg = _cfg(500_000.0)
+    with PaperAccountLedger(db_path) as ledger:
+        ledger.initialize(500_000.0)
+        s = ledger.process_trading_day(
+            "2026-12-16",
+            {"7203": {"open": 2000.0, "high": 2010.0, "low": 1990.0, "close": 2005.0, "atr_14": 40.0}},
+            cfg,
+        )
+    scan_meta = {
+        "universe_count": 350,
+        "eligible_count": 0,
+        "passed_count": 0,
+        "dynamic_threshold": 0.5060,
+        "quantile": 0.995,
+        "nikkei_sma_dev_20_pct": -1.7,
+        "min_nikkei_sma_dev_20_pct": 0.0,
+        "regime_blocked": True,
+        "regime_block_reason": "日経20日乖離 -1.70% < 基準 +0.0%",
+        "top_ranked_preview": [
+            {
+                "code": "6407",
+                "name": "ＣＫＤ",
+                "sector33": "機械",
+                "score": 0.5112,
+                "gap_to_threshold": 0.0052,
+                "passed": False,
+                "reference_only": True,
+                "filter_status": "日経見送り",
+                "latest_close": 3884.0,
+                "atr_pct_14": 3.4,
+            },
+            {
+                "code": "7203",
+                "name": "トヨタ自動車",
+                "sector33": "輸送用機器",
+                "score": 0.5045,
+                "gap_to_threshold": -0.0015,
+                "passed": False,
+                "reference_only": True,
+                "filter_status": "日経見送り",
+                "latest_close": 2950.0,
+                "atr_pct_14": 2.1,
+            },
+            {
+                "code": "8035",
+                "name": "東京エレクトロン",
+                "sector33": "電気機器",
+                "score": 0.5031,
+                "gap_to_threshold": -0.0029,
+                "passed": False,
+                "reference_only": True,
+                "filter_status": "日経見送り",
+                "latest_close": 24100.0,
+                "atr_pct_14": 3.8,
+            },
+        ],
+    }
+    payload = build_daily_paper_report_payload(s, pending_next_day=[], scan_meta=scan_meta, has_pdf_attachment=True)
+    rank_field = payload["embeds"][0]["fields"][4]
+    assert "新規見送り" in rank_field["value"]
+    assert "ＣＫＤ" in rank_field["value"]
+    assert "トヨタ自動車" in rank_field["value"]
+    assert "東京エレクトロン" in rank_field["value"]
+    assert "参考:基準超" in rank_field["value"]
+    assert "詳細分析PDFを添付" in payload["embeds"][0]["footer"]["text"]
+
+
+def test_render_daily_pdf_report_and_discord_multipart_attachment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daily PDF report must render cleanly to a valid multi-page PDF and attach as multipart/form-data."""
+    import pandas as pd
+    import src.swing.paper_trade.report as report_mod
+    from src.swing.paper_trade.pdf_report import render_daily_pdf_report
+
+    db_path = tmp_path / "paper_pdf.sqlite3"
+    cfg = _cfg(500_000.0)
+    with PaperAccountLedger(db_path) as ledger:
+        ledger.initialize(500_000.0)
+        ledger.queue_pending_orders(
+            "2026-12-15",
+            [{"code": "7203", "name": "トヨタ自動車", "sector33": "輸送用機器", "score": 0.52, "atr_14": 50.0}],
+        )
+        s = ledger.process_trading_day(
+            "2026-12-16",
+            {"7203": {"open": 2000.0, "high": 2060.0, "low": 1990.0, "close": 2040.0, "atr_14": 50.0}},
+            cfg,
+        )
+        snapshots_df = pd.read_sql_query("SELECT * FROM daily_snapshots ORDER BY date", ledger.conn)
+
+    scan_meta = {
+        "universe_count": 340,
+        "eligible_count": 0,
+        "passed_count": 0,
+        "dynamic_threshold": 0.5060,
+        "quantile": 0.995,
+        "nikkei_sma_dev_20_pct": -1.7,
+        "min_nikkei_sma_dev_20_pct": 0.0,
+        "regime_blocked": True,
+        "regime_block_reason": "日経20日乖離 -1.70% < 基準 +0.0%",
+        "top_ranked_top10": [
+            {
+                "code": f"{1000 + i}",
+                "name": f"テスト銘柄{i}",
+                "sector33": "電気機器",
+                "score": round(0.512 - i * 0.002, 4),
+                "gap_to_threshold": round(0.006 - i * 0.002, 4),
+                "passed": False,
+                "reference_only": True,
+                "filter_status": "日経見送り" if i < 7 else "ATR上限超",
+                "latest_close": 2500.0 + i * 100.0,
+                "atr_pct_14": 3.2 + i * 0.3,
+                "sma_dev_20_pct": 1.5 - i * 0.4,
+                "rsi_14": 55.0 + i,
+            }
+            for i in range(10)
+        ],
+        "score_distribution": {
+            "count": 340,
+            "stock_filter_pass_count": 290,
+            "above_threshold_count": 3,
+            "min": 0.451,
+            "median": 0.492,
+            "p95": 0.504,
+            "max": 0.512,
+            "scores": [0.47 + (i % 40) * 0.001 for i in range(340)],
+        },
+        "market_snapshot": {
+            "nikkei_close": 38850.5,
+            "nikkei_ret_1d_pct": -1.15,
+            "nikkei_ret_5d_pct": -1.85,
+            "nikkei_ret_20d_pct": -0.95,
+            "nikkei_sma_dev_20_pct": -1.70,
+            "topix_etf_close": 2740.0,
+            "topix_ret_5d_pct": -1.20,
+            "topix_ret_20d_pct": -0.50,
+            "usdjpy_close": 153.40,
+            "usdjpy_ret_5d_pct": 0.85,
+            "usdjpy_ret_20d_pct": 1.40,
+            "vix_level": 16.4,
+            "vix_ret_5d_pct": 8.2,
+            "us10y_level": 4.32,
+            "us10y_diff_5d": 0.08,
+            "advancers_count": 110,
+            "decliners_count": 220,
+            "unchanged_count": 10,
+            "median_ret_1d_pct": -0.65,
+            "mean_atr_pct_14": 3.12,
+            "pct_above_sma20": 42.5,
+            "sector_top3": [{"sector": "銀行業", "ret_1d_pct": 0.95, "count": 12}],
+            "sector_bottom3": [{"sector": "電気機器", "ret_1d_pct": -1.85, "count": 45}],
+        },
+    }
+    veto_records = [
+        {
+            "code": "5805",
+            "name": "ＳＷＣＣ",
+            "score": 0.512,
+            "veto": True,
+            "veto_category": "analyst_downgrade",
+            "veto_reason": "大和証券が目標株価引き下げ",
+            "material_summary": "直近3営業日以内の目標株価引き下げを検知",
+            "caution_flags": ["目標株価引き下げ"],
+            "provider_used": "gemini",
+            "fallback_reason": None,
+        }
+    ]
+
+    pdf_file = render_daily_pdf_report(
+        summary=s,
+        pending_next_day=[],
+        output_path=tmp_path / "daily_report_2026-12-16.pdf",
+        scan_meta=scan_meta,
+        snapshots_df=snapshots_df,
+        veto_records=veto_records,
+    )
+    assert pdf_file.exists()
+    raw_bytes = pdf_file.read_bytes()
+    assert raw_bytes.startswith(b"%PDF-")
+    assert len(raw_bytes) > 10_000
+
+    captured: dict = {}
+
+    class _DummyResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def _fake_post(url, data=None, files=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["data"] = data
+        captured["files_meta"] = {k: (v[0], v[2], len(v[1].read())) for k, v in (files or {}).items()}
+        captured["json"] = json
+        return _DummyResp()
+
+    monkeypatch.setattr(report_mod.requests, "post", _fake_post)
+    res = send_daily_paper_report(
+        s,
+        pending_next_day=[],
+        scan_meta=scan_meta,
+        webhook_url="https://discord.example/api/webhooks/test",
+        dry_run=False,
+        output_dir=tmp_path / "reports",
+        pdf_path=pdf_file,
+    )
+    assert res["sent"] is True
+    assert res["pdf_attached"] is True
+    assert captured["json"] is None
+    assert "payload_json" in captured["data"]
+    assert captured["files_meta"]["file"][0] == "daily_report_2026-12-16.pdf"
+    assert captured["files_meta"]["file"][1] == "application/pdf"
+    assert captured["files_meta"]["file"][2] == len(raw_bytes)

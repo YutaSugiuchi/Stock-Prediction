@@ -4,6 +4,7 @@ import logging
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -266,6 +267,13 @@ def extract_daily_candidates(
     except Exception as exc:
         logger.debug("Could not persist live_oos_score_history cache: %s", exc)
 
+    # Preserve unfiltered scores for today's diagnostics (always-on TOP3, TOP10, histogram)
+    today_raw_scores = (
+        recent_scores[recent_scores["date"] == target_date][["date", "code", "score"]]
+        .rename(columns={"score": "unfiltered_score"})
+        .copy()
+    )
+
     # Apply overheat, volatility cap & Nikkei/VIX crash regime filter (causal)
     if cfg.overheat_filter.enabled:
         f_cols = [
@@ -306,8 +314,15 @@ def extract_daily_candidates(
         today_dyn["dynamic_threshold"] = cfg.portfolio.min_score_threshold
         today_dyn["passed_dynamic_threshold"] = today_dyn["raw_score"] >= cfg.portfolio.min_score_threshold
 
-    # Join today's bar metrics + JPX master names
+    # Join today's bar metrics + unfiltered scores + JPX master names
     today_full = today_dyn.merge(today_panel, on=["date", "code"], how="inner")
+    if not today_raw_scores.empty:
+        today_full = today_full.merge(today_raw_scores, on=["date", "code"], how="left")
+    if "unfiltered_score" not in today_full.columns:
+        today_full["unfiltered_score"] = today_full["raw_score"]
+    else:
+        today_full["unfiltered_score"] = today_full["unfiltered_score"].fillna(today_full["raw_score"])
+
     if jpx_master_df is not None and not jpx_master_df.empty:
         jm = jpx_master_df[["code", "name", "sector33"]].copy()
         jm["code"] = jm["code"].astype(str)
@@ -397,27 +412,255 @@ def extract_daily_candidates(
         if not today_dyn.empty
         else cfg.dynamic_threshold.min_floor_score
     )
-    top_ranked_preview: list[dict] = []
-    for row in eligible.head(3).itertuples(index=False):
-        sc = float(row.raw_score)
-        top_ranked_preview.append(
-            {
-                "code": str(row.code),
-                "name": str(getattr(row, "name", row.code) or row.code),
-                "sector33": str(getattr(row, "sector33", "-") or "-"),
-                "score": round(sc, 4),
-                "dynamic_threshold": round(dyn_th_val, 4),
-                "gap_to_threshold": round(sc - dyn_th_val, 4),
-                "passed": bool(row.passed_dynamic_threshold),
-                "latest_close": round(float(row.close), 1),
-            }
-        )
 
-    nikkei_dev = (
-        round(float(today_panel["nikkei_sma_dev_20"].dropna().iloc[0]) * 100.0, 2)
+    nikkei_dev_raw = (
+        float(today_panel["nikkei_sma_dev_20"].dropna().iloc[0])
         if "nikkei_sma_dev_20" in today_panel.columns and today_panel["nikkei_sma_dev_20"].notna().any()
         else None
     )
+    nikkei_dev = round(nikkei_dev_raw * 100.0, 2) if nikkei_dev_raw is not None else None
+    vix_norm_raw = (
+        float(today_panel["vix_level_norm"].dropna().iloc[0])
+        if "vix_level_norm" in today_panel.columns and today_panel["vix_level_norm"].notna().any()
+        else None
+    )
+    regime_blocked_nk = bool(
+        cfg.overheat_filter.enabled
+        and nikkei_dev_raw is not None
+        and nikkei_dev_raw < float(cfg.overheat_filter.min_nikkei_sma_dev_20)
+    )
+    regime_blocked_vix = bool(
+        cfg.overheat_filter.enabled
+        and cfg.overheat_filter.max_vix_level is not None
+        and vix_norm_raw is not None
+        and vix_norm_raw > (float(cfg.overheat_filter.max_vix_level) / 20.0)
+    )
+    regime_blocked = bool(regime_blocked_nk or regime_blocked_vix)
+    regime_block_reason = ""
+    if regime_blocked_nk:
+        regime_block_reason = (
+            f"日経20日乖離 {nikkei_dev:+.2f}% < 基準 {float(cfg.overheat_filter.min_nikkei_sma_dev_20) * 100.0:+.1f}%"
+        )
+    elif regime_blocked_vix and vix_norm_raw is not None:
+        regime_block_reason = (
+            f"VIX {vix_norm_raw * 20.0:.1f} > 上限 {float(cfg.overheat_filter.max_vix_level):.1f}"
+        )
+
+    # Diagnostic per-stock filter classification on today's universe (strictly read-only for reporting)
+    universe_df = today_full[today_full["in_universe"].fillna(False)].copy()
+
+    def _classify_stock_row(row_obj: Any) -> tuple[bool, str]:
+        event_ok = bool(getattr(row_obj, "entry_allowed_by_event", True))
+        if pd.isna(event_ok):
+            event_ok = True
+        atr_val = getattr(row_obj, "atr_pct_14", np.nan)
+        sma_val = getattr(row_obj, "sma_dev_20", np.nan)
+        rsi_val = getattr(row_obj, "rsi_14", np.nan)
+
+        atr_ok = True
+        sma_ok = True
+        rsi_ok = True
+        if cfg.overheat_filter.enabled:
+            if cfg.overheat_filter.max_atr_pct_14 is not None and pd.notna(atr_val):
+                atr_ok = float(atr_val) <= float(cfg.overheat_filter.max_atr_pct_14)
+            if pd.notna(sma_val):
+                sma_ok = float(sma_val) <= float(cfg.overheat_filter.max_sma_dev_20)
+            if pd.notna(rsi_val):
+                rsi_ok = float(rsi_val) <= float(cfg.overheat_filter.max_rsi_14)
+
+        stock_ok = bool(event_ok and atr_ok and sma_ok and rsi_ok)
+        if not event_ok:
+            return False, "決算/イベント除外"
+        if not atr_ok:
+            return False, "ATR上限超"
+        if not (sma_ok and rsi_ok):
+            return False, "過熱(乖離/RSI)"
+        if regime_blocked:
+            return True, "日経見送り" if regime_blocked_nk else "VIX見送り"
+        if bool(getattr(row_obj, "passed_dynamic_threshold", False)):
+            return True, "合格"
+        return True, "閾値未満"
+
+    def _to_rank_item(row_obj: Any, *, score_val: float, filter_status: str, reference_only: bool) -> dict:
+        atr_raw = getattr(row_obj, "atr_pct_14", np.nan)
+        sma_raw = getattr(row_obj, "sma_dev_20", np.nan)
+        rsi_raw = getattr(row_obj, "rsi_14", np.nan)
+        ret5_raw = getattr(row_obj, "ret_5d", np.nan)
+        return {
+            "code": str(row_obj.code),
+            "name": str(getattr(row_obj, "name", row_obj.code) or row_obj.code),
+            "sector33": str(getattr(row_obj, "sector33", "-") or "-"),
+            "score": round(score_val, 4),
+            "dynamic_threshold": round(dyn_th_val, 4),
+            "gap_to_threshold": round(score_val - dyn_th_val, 4),
+            "passed": bool(getattr(row_obj, "passed_dynamic_threshold", False)) and not reference_only,
+            "reference_only": bool(reference_only),
+            "filter_status": filter_status,
+            "latest_close": round(float(row_obj.close), 1),
+            "atr_pct_14": round(float(atr_raw) * 100.0, 2) if pd.notna(atr_raw) else None,
+            "sma_dev_20_pct": round(float(sma_raw) * 100.0, 2) if pd.notna(sma_raw) else None,
+            "rsi_14": round(float(rsi_raw) * 100.0, 1) if pd.notna(rsi_raw) else None,
+            "ret_5d_pct": round(float(ret5_raw) * 100.0, 2) if pd.notna(ret5_raw) else None,
+        }
+
+    # Always-on TOP3 preview: prefer eligible stocks; when regime/filter leaves 0 eligible,
+    # fall back to stock-filter-passing raw scores (or all universe raw scores) as reference-only TOP3.
+    top_ranked_preview: list[dict] = []
+    if not eligible.empty:
+        for row in eligible.head(3).itertuples(index=False):
+            _, status = _classify_stock_row(row)
+            top_ranked_preview.append(
+                _to_rank_item(row, score_val=float(row.raw_score), filter_status=status, reference_only=False)
+            )
+    elif not universe_df.empty:
+        sort_cols = ["unfiltered_score", "avg_turnover_20d", "code"] if "avg_turnover_20d" in universe_df.columns else ["unfiltered_score", "code"]
+        sort_asc = [False, False, True] if len(sort_cols) == 3 else [False, True]
+        uni_sorted = universe_df[universe_df["unfiltered_score"].notna()].sort_values(sort_cols, ascending=sort_asc)
+        stock_ok_rows: list[tuple[Any, str]] = []
+        fallback_rows: list[tuple[Any, str]] = []
+        for row in uni_sorted.itertuples(index=False):
+            s_ok, status = _classify_stock_row(row)
+            if s_ok:
+                stock_ok_rows.append((row, status))
+            else:
+                fallback_rows.append((row, status))
+        picked_preview = stock_ok_rows[:3] if stock_ok_rows else fallback_rows[:3]
+        for row, status in picked_preview:
+            top_ranked_preview.append(
+                _to_rank_item(
+                    row,
+                    score_val=float(row.unfiltered_score),
+                    filter_status=status,
+                    reference_only=True,
+                )
+            )
+
+    # TOP10 universe ranking by unfiltered model score (for daily PDF analysis report)
+    top_ranked_top10: list[dict] = []
+    stock_filter_pass_count = 0
+    if not universe_df.empty:
+        sort_cols = ["unfiltered_score", "avg_turnover_20d", "code"] if "avg_turnover_20d" in universe_df.columns else ["unfiltered_score", "code"]
+        sort_asc = [False, False, True] if len(sort_cols) == 3 else [False, True]
+        uni_sorted_all = universe_df[universe_df["unfiltered_score"].notna()].sort_values(sort_cols, ascending=sort_asc)
+        for idx_r, row in enumerate(uni_sorted_all.itertuples(index=False)):
+            s_ok, status = _classify_stock_row(row)
+            if s_ok:
+                stock_filter_pass_count += 1
+            if idx_r < 10:
+                ref_only = bool(regime_blocked or not s_ok)
+                top_ranked_top10.append(
+                    _to_rank_item(
+                        row,
+                        score_val=float(row.unfiltered_score),
+                        filter_status=status,
+                        reference_only=ref_only,
+                    )
+                )
+
+    # Universe score distribution summary for daily PDF histogram
+    score_series = (
+        universe_df["unfiltered_score"].dropna().astype(float)
+        if not universe_df.empty and "unfiltered_score" in universe_df.columns
+        else pd.Series(dtype=float)
+    )
+    if not score_series.empty:
+        score_distribution = {
+            "count": int(len(score_series)),
+            "stock_filter_pass_count": int(stock_filter_pass_count),
+            "above_threshold_count": int((score_series >= dyn_th_val).sum()),
+            "min": round(float(score_series.min()), 4),
+            "p25": round(float(score_series.quantile(0.25)), 4),
+            "median": round(float(score_series.median()), 4),
+            "mean": round(float(score_series.mean()), 4),
+            "p75": round(float(score_series.quantile(0.75)), 4),
+            "p95": round(float(score_series.quantile(0.95)), 4),
+            "max": round(float(score_series.max()), 4),
+            "scores": [round(float(x), 5) for x in score_series.tolist()],
+        }
+    else:
+        score_distribution = {
+            "count": 0,
+            "stock_filter_pass_count": 0,
+            "above_threshold_count": 0,
+            "scores": [],
+        }
+
+    # Market & breadth snapshot for daily PDF market analysis
+    def _first_valid(df_in: pd.DataFrame, col: str, scale: float = 1.0, digits: int = 2) -> float | None:
+        if col not in df_in.columns or not df_in[col].notna().any():
+            return None
+        return round(float(df_in[col].dropna().iloc[0]) * scale, digits)
+
+    bench_row = None
+    if bench_df is not None and not bench_df.empty:
+        bench_upto_target = bench_df.copy()
+        bench_upto_target.index = pd.to_datetime(bench_upto_target.index).tz_localize(None).normalize()
+        bench_slice = bench_upto_target.sort_index().loc[:target_date]
+        if not bench_slice.empty:
+            bench_row = bench_slice.iloc[-1]
+
+    adv_cnt = decl_cnt = unch_cnt = 0
+    med_ret_1d = None
+    mean_atr_pct = None
+    pct_above_sma20 = None
+    sector_top3: list[dict] = []
+    sector_bottom3: list[dict] = []
+    if not universe_df.empty:
+        if "ret_1d" in universe_df.columns:
+            r1 = universe_df["ret_1d"].dropna()
+            if not r1.empty:
+                adv_cnt = int((r1 > 0.0).sum())
+                decl_cnt = int((r1 < 0.0).sum())
+                unch_cnt = int((r1 == 0.0).sum())
+                med_ret_1d = round(float(r1.median()) * 100.0, 2)
+        if "atr_pct_14" in universe_df.columns and universe_df["atr_pct_14"].notna().any():
+            mean_atr_pct = round(float(universe_df["atr_pct_14"].dropna().mean()) * 100.0, 2)
+        if "sma_dev_20" in universe_df.columns and universe_df["sma_dev_20"].notna().any():
+            s20 = universe_df["sma_dev_20"].dropna()
+            pct_above_sma20 = round(float((s20 > 0.0).mean()) * 100.0, 1)
+        if "sector33" in universe_df.columns and "ret_1d" in universe_df.columns:
+            sec_df = universe_df[universe_df["sector33"].notna() & (universe_df["sector33"] != "-")]
+            sec_agg = (
+                sec_df.groupby("sector33", as_index=False)
+                .agg(mean_ret_1d=("ret_1d", "mean"), count=("code", "count"))
+            )
+            sec_agg = sec_agg[sec_agg["count"] >= 3].sort_values("mean_ret_1d", ascending=False)
+            if not sec_agg.empty:
+                sector_top3 = [
+                    {"sector": str(r.sector33), "ret_1d_pct": round(float(r.mean_ret_1d) * 100.0, 2), "count": int(r.count)}
+                    for r in sec_agg.head(3).itertuples(index=False)
+                ]
+                sector_bottom3 = [
+                    {"sector": str(r.sector33), "ret_1d_pct": round(float(r.mean_ret_1d) * 100.0, 2), "count": int(r.count)}
+                    for r in sec_agg.tail(3).sort_values("mean_ret_1d", ascending=True).itertuples(index=False)
+                ]
+
+    market_snapshot = {
+        "nikkei_close": _first_valid(today_panel, "nikkei_close", 1.0, 1),
+        "nikkei_ret_1d_pct": _first_valid(today_panel, "nikkei_ret_1d", 100.0, 2),
+        "nikkei_ret_5d_pct": _first_valid(today_panel, "nikkei_ret_5d", 100.0, 2),
+        "nikkei_ret_20d_pct": _first_valid(today_panel, "nikkei_ret_20d", 100.0, 2),
+        "nikkei_sma_dev_20_pct": nikkei_dev,
+        "nikkei_vol_20_pct": _first_valid(today_panel, "nikkei_vol_20", 100.0, 2),
+        "topix_etf_close": _first_valid(today_panel, "topix_etf_close", 1.0, 1),
+        "topix_ret_5d_pct": _first_valid(today_panel, "topix_ret_5d", 100.0, 2),
+        "topix_ret_20d_pct": _first_valid(today_panel, "topix_ret_20d", 100.0, 2),
+        "usdjpy_close": round(float(bench_row["usdjpy_close"]), 2) if bench_row is not None and "usdjpy_close" in bench_row and pd.notna(bench_row["usdjpy_close"]) else None,
+        "usdjpy_ret_5d_pct": _first_valid(today_panel, "usdjpy_ret_5d", 100.0, 2),
+        "usdjpy_ret_20d_pct": _first_valid(today_panel, "usdjpy_ret_20d", 100.0, 2),
+        "vix_level": round(vix_norm_raw * 20.0, 2) if vix_norm_raw is not None else None,
+        "vix_ret_5d_pct": _first_valid(today_panel, "vix_ret_5d", 100.0, 2),
+        "us10y_level": round(float(bench_row["us10y_close"]), 3) if bench_row is not None and "us10y_close" in bench_row and pd.notna(bench_row["us10y_close"]) else None,
+        "us10y_diff_5d": _first_valid(today_panel, "us10y_diff_5d", 1.0, 3),
+        "advancers_count": adv_cnt,
+        "decliners_count": decl_cnt,
+        "unchanged_count": unch_cnt,
+        "median_ret_1d_pct": med_ret_1d,
+        "mean_atr_pct_14": mean_atr_pct,
+        "pct_above_sma20": pct_above_sma20,
+        "sector_top3": sector_top3,
+        "sector_bottom3": sector_bottom3,
+    }
 
     meta = {
         "signal_date": target_date.strftime("%Y-%m-%d"),
@@ -427,7 +670,13 @@ def extract_daily_candidates(
         "dynamic_threshold": dyn_th_val,
         "quantile": float(cfg.dynamic_threshold.quantile),
         "nikkei_sma_dev_20_pct": nikkei_dev,
+        "min_nikkei_sma_dev_20_pct": round(float(cfg.overheat_filter.min_nikkei_sma_dev_20) * 100.0, 2),
+        "regime_blocked": regime_blocked,
+        "regime_block_reason": regime_block_reason,
         "selection_mode": selection_mode,
         "top_ranked_preview": top_ranked_preview,
+        "top_ranked_top10": top_ranked_top10,
+        "score_distribution": score_distribution,
+        "market_snapshot": market_snapshot,
     }
     return candidates, panel_upto, meta
