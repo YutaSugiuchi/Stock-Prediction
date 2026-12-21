@@ -1,1 +1,2 @@
 ﻿id,position_id,code,name,signal_date,entry_date,exit_date,shares,entry_price,exit_price,gross_entry_value,net_exit_value,pnl_jpy,pnl_pct,holding_days,exit_reason
+1,2,3110,日東紡績,2026-12-15,2026-12-16,2026-12-21,44,2297.4410000000003,2424.37797,101087.40400000001,106672.63068,5585.2266799999925,0.055251460211600545,4,trailing_stop
