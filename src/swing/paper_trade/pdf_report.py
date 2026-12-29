@@ -308,12 +308,12 @@ def _render_page_1(
 
     # Regime status callout at bottom of right card
     reg_msg = scan_meta.get("regime_block_reason") or (
-        "順張り環境（日経20日線以上）：フィルター＆動的閾値通過銘柄を審査対象とします。"
+        "順張り環境(日経20日線以上)：閾値通過銘柄を審査対象とします"
         if not regime_blocked
-        else "市場レジームフィルター発動中：新規エントリーを見送り、キャッシュを温存します。"
+        else "市場レジーム停止中：新規エントリーを見送り、現金を温存"
     )
     _draw_box(canvas, 0.532, 0.594, 0.420, 0.034, facecolor=badge_bg, edgecolor=badge_fg, linewidth=0.6, rounding=0.005)
-    canvas.text(0.542, 0.611, _trunc(reg_msg, 52), fontsize=7.0, fontweight="bold", color=badge_fg, va="center")
+    canvas.text(0.542, 0.611, _trunc(reg_msg, 34), fontsize=6.9, fontweight="bold", color=badge_fg, va="center")
 
     # 4) Equity Curve Chart
     _draw_section_title(canvas, 0.035, 0.553, "3. 仮想口座 資産推移 (Equity Curve)")
@@ -553,11 +553,13 @@ def _render_page_2(
                     col_c = _GREEN if gap >= 0 else _SLATE
                 elif ci == 10:
                     fw = "bold"
-                    if "合格" in st_label:
+                    if "保有中" in st_label or "業種上限" in st_label:
+                        col_c = _BLUE
+                    elif "合格" in st_label:
                         col_c = _GREEN
                     elif "見送り" in st_label:
                         col_c = _AMBER
-                    elif any(k in st_label for k in ("上限", "過熱", "除外")):
+                    elif any(k in st_label for k in ("上限", "過熱", "除外", "分割")):
                         col_c = _RED
                     else:
                         col_c = _MUTED
@@ -565,13 +567,47 @@ def _render_page_2(
     else:
         canvas.text(0.50, 0.460, "ランキングデータがありません", fontsize=8.0, color=_MUTED, va="center", ha="center")
 
+    # Quarantined unadjusted-split / price-anomaly footnote below TOP10
+    quarantined = scan_meta.get("quarantined_split_tickers") or []
+    if quarantined:
+        q_txt = ", ".join(
+            f"{_trunc(q.get('name', q['code']), 10)}({q['code']}: {float(q['jump_pct']):+.1f}%)"
+            for q in quarantined[:5]
+        )
+        if len(quarantined) > 5:
+            q_txt += f" 他{len(quarantined) - 5}件"
+        canvas.text(
+            0.038,
+            0.303,
+            _trunc(f"※ 分割未反映/価格異常により推論・閾値履歴から除外 ({len(quarantined)}銘柄): {q_txt}", 102),
+            fontsize=6.7,
+            fontweight="bold",
+            color=_RED,
+            va="center",
+            ha="left",
+        )
+
     # 4) Phase 2 News / LLM Hard Veto Log
-    _draw_section_title(canvas, 0.035, 0.285, "9. Phase 2 ニュース・適時開示 ＆ LLM Hard Veto 審査ログ")
-    _draw_box(canvas, 0.035, 0.045, 0.930, 0.233, facecolor=_CARD_BG, edgecolor=_BORDER, rounding=0.008)
+    _draw_section_title(canvas, 0.035, 0.281, "9. Phase 2 ニュース・適時開示 ＆ LLM Hard Veto 審査ログ")
+    _draw_box(canvas, 0.035, 0.042, 0.930, 0.233, facecolor=_CARD_BG, edgecolor=_BORDER, rounding=0.008)
+
+    skipped_pf = scan_meta.get("skipped_portfolio_candidates") or []
+    y_start = 0.257
+    row_step = 0.042
+    if skipped_pf:
+        sk_line = "事前スキップ(保有中/業種上限): " + " / ".join(
+            f"{_trunc(s.get('name', s['code']), 8)}({s['code']}:{s['skip_reason']})" for s in skipped_pf[:5]
+        )
+        if len(skipped_pf) > 5:
+            sk_line += f" 他{len(skipped_pf) - 5}件"
+        _draw_box(canvas, 0.044, 0.246, 0.912, 0.021, facecolor="#EFF6FF", edgecolor="#BFDBFE", linewidth=0.5, rounding=0.004)
+        canvas.text(0.052, 0.2565, _trunc(sk_line, 98), fontsize=6.6, fontweight="bold", color=_BLUE, va="center", ha="left")
+        y_start = 0.231
+        row_step = 0.038
 
     if veto_records:
         for i_v, rec in enumerate(veto_records[:5]):
-            ry_top = 0.258 - i_v * 0.043
+            ry_top = y_start - i_v * row_step
             is_veto = bool(rec.get("veto", False))
             status_tag = f"VETO ({rec.get('veto_category', 'risk')})" if is_veto else "通過 (PASS)"
             tag_col = _RED if is_veto else _GREEN
@@ -582,7 +618,7 @@ def _render_page_2(
                 f"{i_v + 1}. {_trunc(rec.get('name', ''), 12)} ({rec.get('code', '')}) "
                 f"スコア {float(rec.get('score', 0.0)):.4f}  |  判定: {status_tag}  |  審査: {prov}{fb_str}"
             )
-            canvas.text(0.050, ry_top, _trunc(header_line, 92), fontsize=7.2, fontweight="bold", color=tag_col, va="center")
+            canvas.text(0.050, ry_top, _trunc(header_line, 92), fontsize=7.0, fontweight="bold", color=tag_col, va="center")
 
             detail_parts: list[str] = []
             cautions = rec.get("caution_flags") or []
@@ -593,15 +629,17 @@ def _render_page_2(
             elif rec.get("material_summary"):
                 detail_parts.append("要約: " + str(rec["material_summary"]))
             detail_line = "  |  ".join(detail_parts) if detail_parts else "特記材料なし"
-            canvas.text(0.062, ry_top - 0.017, _trunc(detail_line, 96), fontsize=6.7, color=_SLATE, va="center")
-    else:
+            canvas.text(0.062, ry_top - 0.0155, _trunc(detail_line, 96), fontsize=6.5, color=_SLATE, va="center")
+    elif not skipped_pf:
         regime_blocked = bool(scan_meta.get("regime_blocked", False))
         if regime_blocked:
             reason_txt = scan_meta.get("regime_block_reason") or "市場レジームフィルター発動"
             msg = f"本日は {reason_txt} により新規エントリー見送りのため、Phase 2 個別銘柄審査は実行されていません。"
         else:
             msg = "本日は動的合格ラインを通過した新規候補がなかったため、Phase 2 個別銘柄審査は実行されていません。"
-        canvas.text(0.50, 0.165, msg, fontsize=7.8, color=_MUTED, va="center", ha="center")
+        canvas.text(0.50, 0.160, msg, fontsize=7.8, color=_MUTED, va="center", ha="center")
+    else:
+        canvas.text(0.50, 0.145, "本日の定量合格銘柄はすべて保有中または業種上限のため、新規の Phase 2 審査はありませんでした。", fontsize=7.4, color=_MUTED, va="center", ha="center")
 
     # Footer
     canvas.text(0.50, 0.018, f"Page 2 / 2  —  JP Swing AI Paper Trading Daily Report ({summary.trading_date})", fontsize=7.0, color=_MUTED, ha="center", va="center")

@@ -436,3 +436,161 @@ def test_render_daily_pdf_report_and_discord_multipart_attachment(tmp_path: Path
     assert captured["files_meta"]["file"][0] == "daily_report_2026-12-16.pdf"
     assert captured["files_meta"]["file"][1] == "application/pdf"
     assert captured["files_meta"]["file"][2] == len(raw_bytes)
+
+
+def test_unadjusted_split_quarantine_isolates_persistent_split_and_reports_note(tmp_path: Path) -> None:
+    """Step 1 regression test: persistent unadjusted split (-66% step-change) within recent
+    lookback window must be detected and quarantined before feature/inference, and noted in reports.
+    """
+    import pandas as pd
+    from src.swing.data.sanitizer import detect_unadjusted_split_anomalies, quarantine_unadjusted_splits
+
+    dates = pd.bdate_range("2026-11-16", periods=30)
+    rows: list[dict] = []
+    for i, d in enumerate(dates):
+        # Clean ticker 7203
+        rows.append({"date": d, "code": "7203", "open": 2000.0, "high": 2020.0, "low": 1990.0, "close": 2010.0, "volume": 1_000_000})
+        # Split-glitch ticker 6507: 1:3 unadjusted split at bar 22 (10180 -> 3450, persistent!)
+        px = 10180.0 if i < 22 else 3450.0 + (i - 22) * 30.0
+        rows.append({"date": d, "code": "6507", "open": px, "high": px * 1.01, "low": px * 0.99, "close": px, "volume": 500_000})
+    df = pd.DataFrame(rows)
+
+    anomalies = detect_unadjusted_split_anomalies(df, as_of_date=dates[-1], max_abs_daily_return=0.30, lookback_days=25)
+    assert "6507" in anomalies
+    assert "7203" not in anomalies
+    assert anomalies["6507"]["jump_pct"] < -60.0
+    assert "分割未反映" in str(anomalies["6507"]["reason"])
+
+    clean_df, quarantined = quarantine_unadjusted_splits(df, as_of_date=dates[-1], max_abs_daily_return=0.30, lookback_days=25)
+    assert set(clean_df["code"].unique()) == {"7203"}
+    assert "6507" in quarantined
+
+    # Verify Discord report displays the quarantine note clearly
+    db_path = tmp_path / "paper_split.sqlite3"
+    cfg = _cfg(500_000.0)
+    with PaperAccountLedger(db_path) as ledger:
+        ledger.initialize(500_000.0)
+        s = ledger.process_trading_day("2026-12-29", {"7203": {"open": 2000.0, "high": 2020.0, "low": 1990.0, "close": 2010.0, "atr_14": 40.0}}, cfg)
+    payload = build_daily_paper_report_payload(
+        s,
+        pending_next_day=[],
+        scan_meta={
+            "universe_count": 348,
+            "eligible_count": 295,
+            "dynamic_threshold": 0.5305,
+            "quantile": 0.995,
+            "nikkei_sma_dev_20_pct": 1.4,
+            "top_ranked_preview": [
+                {"code": "7203", "name": "トヨタ", "score": 0.535, "gap_to_threshold": 0.0045, "passed": True, "latest_close": 2010.0, "atr_pct_14": 2.0}
+            ],
+            "quarantined_split_tickers": [
+                {**anomalies["6507"], "name": "シンフォニア", "sector33": "電気機器"}
+            ],
+        },
+    )
+    rank_val = payload["embeds"][0]["fields"][4]["value"]
+    assert "分割未反映/価格異常により除外" in rank_val
+    assert "6507" in rank_val
+
+
+def test_portfolio_pre_filter_excludes_held_and_held_sector_before_phase2(tmp_path: Path) -> None:
+    """Step 2 regression test: held stocks (5803, 4461) and held-sector stocks (5016 非鉄金属)
+    must be excluded BEFORE Phase 2 LLM review while promoting next eligible candidates.
+    """
+    from src.swing.paper_trade.pdf_report import render_daily_pdf_report
+    from src.swing.pipeline.daily_candidates import (
+        BuyCandidate,
+        annotate_meta_with_portfolio_skips,
+        filter_candidates_against_portfolio,
+    )
+
+    def _mk(code: str, name: str, sector: str, score: float) -> BuyCandidate:
+        return BuyCandidate(
+            signal_date="2026-12-29",
+            code=code,
+            name=name,
+            sector33=sector,
+            score=score,
+            dynamic_threshold=0.5305,
+            passed_threshold=True,
+            latest_close=2000.0,
+            recommended_entry_price=2000.0,
+            stop_loss_price=1840.0,
+            stop_loss_pct_from_entry=8.0,
+            trailing_activation_price=2160.0,
+            recommended_shares=50,
+            estimated_budget_jpy=100_000.0,
+            atr_14=80.0,
+            atr_pct_14=4.0,
+            ret_5d_pct=3.0,
+            ret_20d_pct=6.0,
+            sma_dev_20_pct=2.0,
+            rsi_14=58.0,
+            avg_turnover_20d_jpy=5e9,
+            nikkei_sma_dev_20_pct=1.4,
+        )
+
+    raw_cands = [
+        _mk("5803", "フジクラ", "非鉄金属", 0.5478),
+        _mk("5016", "ＪＸ金属", "非鉄金属", 0.5438),
+        _mk("7735", "ＳＣＲＥＥＮ", "電気機器", 0.5432),
+        _mk("4565", "ネクセラファーマ", "医薬品", 0.5372),
+        _mk("8050", "セイコーグループ", "精密機器", 0.5362),
+        _mk("4461", "第一工業製薬", "化学", 0.5352),
+        _mk("7203", "トヨタ自動車", "輸送用機器", 0.5340),
+        _mk("6857", "アドバンテスト", "電気機器", 0.5335),  # Same day duplicate sector as 7735
+        _mk("8306", "三菱ＵＦＪ", "銀行業", 0.5330),
+    ]
+    open_positions = [
+        {"code": "4461", "name": "第一工業製薬", "sector33": "化学"},
+        {"code": "3994", "name": "マネーフォワード", "sector33": "情報・通信業"},
+        {"code": "5803", "name": "フジクラ", "sector33": "非鉄金属"},
+    ]
+
+    actionable, skipped = filter_candidates_against_portfolio(
+        raw_cands,
+        open_positions,
+        max_positions_per_sector=1,
+        top_k=5,
+    )
+    assert [c.code for c in actionable] == ["7735", "4565", "8050", "7203", "8306"]
+    skip_map = {s["code"]: s["skip_reason"] for s in skipped}
+    assert skip_map["5803"] == "保有中"
+    assert skip_map["4461"] == "保有中"
+    assert "業種上限" in skip_map["5016"] and "非鉄金属" in skip_map["5016"]
+    assert "当日同業種上限" in skip_map["6857"]
+
+    # Verify meta annotation, Discord payload, and PDF rendering include skip reasons
+    meta = {
+        "universe_count": 350,
+        "eligible_count": 298,
+        "dynamic_threshold": 0.5305,
+        "quantile": 0.995,
+        "nikkei_sma_dev_20_pct": 1.4,
+        "top_ranked_preview": [
+            {"code": "5803", "name": "フジクラ", "score": 0.5478, "gap_to_threshold": 0.0173, "passed": True, "filter_status": "合格", "latest_close": 2522.0, "atr_pct_14": 4.7},
+            {"code": "5016", "name": "ＪＸ金属", "score": 0.5438, "gap_to_threshold": 0.0133, "passed": True, "filter_status": "合格", "latest_close": 1994.0, "atr_pct_14": 4.4},
+            {"code": "7735", "name": "ＳＣＲＥＥＮ", "score": 0.5432, "gap_to_threshold": 0.0127, "passed": True, "filter_status": "合格", "latest_close": 7485.0, "atr_pct_14": 4.9},
+        ],
+        "top_ranked_top10": [
+            {"code": "5803", "name": "フジクラ", "sector33": "非鉄金属", "score": 0.5478, "gap_to_threshold": 0.0173, "passed": True, "filter_status": "合格", "latest_close": 2522.0, "atr_pct_14": 4.7, "sma_dev_20_pct": 5.1, "rsi_14": 62.0},
+            {"code": "5016", "name": "ＪＸ金属", "sector33": "非鉄金属", "score": 0.5438, "gap_to_threshold": 0.0133, "passed": True, "filter_status": "合格", "latest_close": 1994.0, "atr_pct_14": 4.4, "sma_dev_20_pct": 3.0, "rsi_14": 59.0},
+        ],
+    }
+    annotate_meta_with_portfolio_skips(meta, skipped)
+    assert meta["top_ranked_preview"][0]["portfolio_skip_reason"] == "保有中"
+    assert "業種上限" in meta["top_ranked_preview"][1]["portfolio_skip_reason"]
+
+    db_path = tmp_path / "paper_skip.sqlite3"
+    cfg = _cfg(500_000.0)
+    with PaperAccountLedger(db_path) as ledger:
+        ledger.initialize(500_000.0)
+        s = ledger.process_trading_day("2026-12-29", {"7203": {"open": 2000.0, "high": 2020.0, "low": 1990.0, "close": 2010.0, "atr_14": 40.0}}, cfg)
+    payload = build_daily_paper_report_payload(s, pending_next_day=[], scan_meta=meta)
+    rank_val = payload["embeds"][0]["fields"][4]["value"]
+    assert "スキップ:保有中" in rank_val
+    assert "審査前スキップ" in rank_val
+
+    pdf_file = render_daily_pdf_report(s, [], output_path=tmp_path / "skip_report.pdf", scan_meta=meta, veto_records=[])
+    assert pdf_file.exists() and pdf_file.read_bytes().startswith(b"%PDF-")
+

@@ -159,6 +159,7 @@ phase2:
   openai_model: "gpt-4o-mini"
   llm_timeout_seconds: 30
   analyst_downgrade_lookback_business_days: 3
+  structural_veto_lookback_business_days: 12
   major_holder_reduce_high_sma_dev_pct: 5.0
   major_holder_reduce_high_rsi: 65.0
   chart_lookback_days: 65             # 直近約3ヶ月 (65営業日) ローソク足チャート

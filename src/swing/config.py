@@ -135,6 +135,7 @@ class Phase2Config:
     openai_model: str = "gpt-4o-mini"
     llm_timeout_seconds: int = 30
     analyst_downgrade_lookback_business_days: int = 3
+    structural_veto_lookback_business_days: int = 12
     major_holder_reduce_high_sma_dev_pct: float = 5.0
     major_holder_reduce_high_rsi: float = 65.0
     chart_lookback_days: int = 65

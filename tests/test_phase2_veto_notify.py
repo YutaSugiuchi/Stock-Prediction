@@ -325,3 +325,103 @@ def test_gemini_fallback_model_retry_and_discord_fallback_reason() -> None:
     assert "フォールバック理由" in payload["embeds"][0]["description"]
     assert "404" in payload["embeds"][0]["description"]
 
+
+def test_analyst_downgrade_boundary_3bd_veto_4bd_pass_and_stale_llm_guardrail() -> None:
+    """Step 3 regression test:
+    - Analyst downgrade at 3 business days -> VETO (rule & LLM)
+    - Analyst downgrade at 4 business days -> PASS (caution only)
+    - Stale analyst downgrade (5bd / 8bd) -> PASS even if LLM miscounts and outputs veto=True!
+    - Structural adverse event (dilution/downgrade) at 8bd (<=12bd) -> VETO, at 15bd (>12bd) -> PASS
+    """
+    from src.swing.veto.llm_veto import _build_veto_prompt, _business_days_since
+
+    as_of = "2026-12-29"
+    # Verify exact TSE business-day counts relative to 2026-12-29 (Tue)
+    assert _business_days_since("2026-12-24", as_of) == 3  # Thu -> Fri(1), Mon(2), Tue(3)
+    assert _business_days_since("2026-12-23", as_of) == 4  # Wed -> Thu(1), Fri(2), Mon(3), Tue(4)
+    assert _business_days_since("2026-12-22", as_of) == 5  # SCREEN case
+    assert _business_days_since("2026-12-17", as_of) == 8  # Fujikura case
+
+    p2_rule = Phase2Config(
+        llm_provider="rule_only",
+        analyst_downgrade_lookback_business_days=3,
+        structural_veto_lookback_business_days=12,
+    )
+    cand = _sample_candidate()
+    cand.signal_date = as_of
+
+    # 1) Exact boundary: 3 business days ago (2026-12-24) -> Hard Veto
+    intel_3bd = CompanyIntelBundle(
+        code="7735",
+        name="ＳＣＲＥＥＮ",
+        as_of_date=as_of,
+        news=[NewsItem("2026-12-24 09:00", "SCREEN－みずほが目標株価引き下げ")],
+    )
+    dec_3bd = evaluate_candidate_veto(cand, intel_3bd, p2_rule)
+    assert dec_3bd.veto is True
+    assert dec_3bd.veto_category == "analyst_downgrade"
+
+    # 2) Exact boundary: 4 business days ago (2026-12-23) -> Pass with caution flag only
+    intel_4bd = CompanyIntelBundle(
+        code="7735",
+        name="ＳＣＲＥＥＮ",
+        as_of_date=as_of,
+        news=[NewsItem("2026-12-23 09:00", "SCREEN－みずほが目標株価引き下げ")],
+    )
+    dec_4bd = evaluate_candidate_veto(cand, intel_4bd, p2_rule)
+    assert dec_4bd.veto is False
+    assert any("4営業日前" in c for c in dec_4bd.caution_flags)
+
+    # 3) Stale 5bd (2026-12-22) & 8bd (2026-12-17) downgrades with hallucinating LLM -> post-LLM guardrail MUST pass!
+    intel_5bd = CompanyIntelBundle(
+        code="7735",
+        name="ＳＣＲＥＥＮ",
+        as_of_date=as_of,
+        news=[NewsItem("2026-12-22 10:00", "SCREEN－みずほ証券が目標株価引き下げ")],
+    )
+    prompt_5bd = _build_veto_prompt(cand, intel_5bd, p2_rule)
+    assert "5営業日前" in prompt_5bd
+
+    p2_gemini = Phase2Config(
+        llm_provider="gemini",
+        gemini_model="gemini-3.5-flash-lite",
+        analyst_downgrade_lookback_business_days=3,
+        structural_veto_lookback_business_days=12,
+    )
+    hallucinated_llm_veto = {
+        "veto": True,
+        "veto_category": "analyst_downgrade",
+        "veto_reason": "直近3営業日以内の2026年12月22日にみずほ証券による目標株価引き下げ",
+        "material_summary": "目標株価引き下げ報道あり",
+        "overheat_check": {"is_overheated": False, "comment": "通常"},
+        "caution_flags": [],
+        "confidence": "high",
+    }
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}):
+        with patch("src.swing.veto.llm_veto._call_gemini_json", return_value=hallucinated_llm_veto):
+            dec_5bd_llm = evaluate_candidate_veto(cand, intel_5bd, p2_gemini)
+    assert dec_5bd_llm.veto is False
+    assert dec_5bd_llm.veto_category == "none"
+    assert any("期限超過" in c or "5営業日前" in c for c in dec_5bd_llm.caution_flags)
+
+    # 4) Structural adverse material (dilution / 下方修正): 8bd (<=12bd) -> VETO; 15bd (>12bd) -> PASS
+    intel_struct_8bd = CompanyIntelBundle(
+        code="9999",
+        name="テスト社",
+        as_of_date=as_of,
+        disclosures=[DisclosureItem("2026-12-17 15:00", "通期業績予想の下方修正に関するお知らせ")],
+    )
+    dec_struct_8bd = evaluate_candidate_veto(cand, intel_struct_8bd, p2_rule)
+    assert dec_struct_8bd.veto is True
+    assert dec_struct_8bd.veto_category == "downgrade"
+
+    intel_struct_15bd = CompanyIntelBundle(
+        code="9999",
+        name="テスト社",
+        as_of_date=as_of,
+        disclosures=[DisclosureItem("2026-12-08 15:00", "通期業績予想の下方修正に関するお知らせ")],
+    )
+    dec_struct_15bd = evaluate_candidate_veto(cand, intel_struct_15bd, p2_rule)
+    assert dec_struct_15bd.veto is False
+
+

@@ -99,8 +99,11 @@ def build_daily_paper_report_payload(
             for idx, item in enumerate(top3[:3], start=1):
                 gap = float(item["gap_to_threshold"])
                 is_ref = bool(item.get("reference_only", False)) or regime_blocked
+                pf_skip = str(item.get("portfolio_skip_reason") or "").strip()
                 if is_ref:
                     badge = f"参考:基準超 `{gap:+.4f}` / 見送り" if gap >= 0.0 else f"参考:ラインまで `{gap:+.4f}`"
+                elif item.get("passed") and pf_skip:
+                    badge = f"✅合格・スキップ:{pf_skip}"
                 else:
                     badge = "✅合格" if item.get("passed") else f"ラインまで `{gap:+.4f}`"
                 atr_val = item.get("atr_pct_14")
@@ -108,6 +111,23 @@ def build_daily_paper_report_payload(
                 rank_lines.append(
                     f"{idx}. **{item['name']} (`{item['code']}`)** `{item['score']:.4f}` ({badge} / 終値 ¥{item['latest_close']:,.0f}{atr_str})"
                 )
+            skipped_pf = scan_meta.get("skipped_portfolio_candidates") or []
+            if skipped_pf:
+                sk_summary = ", ".join(
+                    f"{s['name']}({s['code']}:{s['skip_reason']})" for s in skipped_pf[:5]
+                )
+                if len(skipped_pf) > 5:
+                    sk_summary += f" 他{len(skipped_pf) - 5}件"
+                rank_lines.append(f"⏭️ 審査前スキップ: {sk_summary}")
+            quarantined = scan_meta.get("quarantined_split_tickers") or []
+            if quarantined:
+                q_summary = ", ".join(
+                    f"{q.get('name', q['code'])}({q['code']}: {float(q['jump_pct']):+.1f}%)"
+                    for q in quarantined[:4]
+                )
+                if len(quarantined) > 4:
+                    q_summary += f" 他{len(quarantined) - 4}件"
+                rank_lines.append(f"⚠️ 分割未反映/価格異常により除外({len(quarantined)}銘柄): {q_summary}")
             rank_val = "\n".join(rank_lines)
         else:
             rank_val = f"{header}\n本日はフィルター通過対象なし（急落レジーム回避または該当なし）"

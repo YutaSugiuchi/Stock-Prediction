@@ -133,21 +133,82 @@ def update_incremental_market_data(
     if new_frames:
         fresh = pd.concat(new_frames, ignore_index=True)
         fresh["date"] = pd.to_datetime(fresh["date"]).dt.tz_localize(None).dt.normalize()
-        # Only append/update rows strictly >= start_dt after sanitizing together with tail history
+
+        # Detect split-adjustment mismatches between existing cache and fresh yfinance bars
+        # (e.g. yfinance retroactively split-adjusted fresh bars while cache holds pre-split history)
+        split_suspects: set[str] = set()
         tail_ctx = ohlcv[ohlcv["date"] >= pd.Timestamp(start_dt) - timedelta(days=15)].copy()
-        combined_tail = pd.concat([tail_ctx, fresh], ignore_index=True)
-        clean_tail = sanitize_ohlcv(
-            combined_tail,
-            max_abs_daily_return=cfg.data.max_abs_daily_return,
-            min_valid_history_days=1,
-        )
-        older = ohlcv[ohlcv["date"] < pd.Timestamp(start_dt) - timedelta(days=15)].copy()
-        ohlcv = (
-            pd.concat([older, clean_tail], ignore_index=True)
-            .sort_values(["code", "date"])
-            .drop_duplicates(subset=["code", "date"], keep="last")
-            .reset_index(drop=True)
-        )
+        try:
+            overlap = fresh[["code", "date", "close"]].merge(
+                tail_ctx[["code", "date", "close"]],
+                on=["code", "date"],
+                suffixes=("_new", "_old"),
+            )
+            if not overlap.empty:
+                ov_ratio = (overlap["close_new"] / overlap["close_old"] - 1.0).abs()
+                split_suspects.update(overlap.loc[ov_ratio > 0.25, "code"].astype(str).unique().tolist())
+
+            # Also check boundary jump between last cached bar before start_dt and first fresh bar
+            pre_boundary = tail_ctx[tail_ctx["date"] < pd.Timestamp(start_dt)].sort_values(["code", "date"]).groupby("code")["close"].last()
+            first_fresh = fresh.sort_values(["code", "date"]).groupby("code")["close"].first()
+            b_cmp = pd.concat([pre_boundary.rename("old"), first_fresh.rename("new")], axis=1).dropna()
+            if not b_cmp.empty:
+                b_ratio = (b_cmp["new"] / b_cmp["old"] - 1.0).abs()
+                split_suspects.update(b_cmp.index[b_ratio > 0.30].astype(str).tolist())
+        except Exception as exc:
+            logger.debug("Split mismatch pre-check skipped: %s", exc)
+
+        if split_suspects:
+            suspect_list = sorted(split_suspects)
+            logger.warning(
+                "Detected %d ticker(s) with possible split-adjustment mismatch vs cache: %s. "
+                "Refreshing full 10y history for affected ticker(s)...",
+                len(suspect_list),
+                ", ".join(suspect_list[:10]),
+            )
+            try:
+                hist_start = ohlcv["date"].min().strftime("%Y-%m-%d")
+                t2c_fix = {f"{c}.T": c for c in suspect_list}
+                raw_fix = p._download_yf_batch(list(t2c_fix.keys()), start=hist_start, end=end_str)
+                fix_df = _extract_batch_ohlcv(raw_fix, t2c_fix)
+                if not fix_df.empty:
+                    fix_df["date"] = pd.to_datetime(fix_df["date"]).dt.tz_localize(None).dt.normalize()
+                    fix_clean = sanitize_ohlcv(
+                        fix_df,
+                        max_abs_daily_return=cfg.data.max_abs_daily_return,
+                        min_valid_history_days=1,
+                    )
+                    refreshed_codes = set(fix_clean["code"].astype(str).unique().tolist())
+                    if refreshed_codes:
+                        ohlcv = ohlcv[~ohlcv["code"].astype(str).isin(refreshed_codes)].copy()
+                        ohlcv = pd.concat([ohlcv, fix_clean], ignore_index=True)
+                        fresh = fresh[~fresh["code"].astype(str).isin(refreshed_codes)].copy()
+                        tail_ctx = ohlcv[ohlcv["date"] >= pd.Timestamp(start_dt) - timedelta(days=15)].copy()
+                        logger.info("Refreshed full split-adjusted history for %d ticker(s): %s", len(refreshed_codes), ", ".join(sorted(refreshed_codes)))
+            except Exception as exc:
+                logger.warning("Full refresh for split-suspect tickers failed (will rely on pre-inference quarantine): %s", exc)
+
+        # Only append/update rows strictly >= start_dt after sanitizing together with tail history
+        if not fresh.empty:
+            combined_tail = pd.concat([tail_ctx, fresh], ignore_index=True)
+            clean_tail = sanitize_ohlcv(
+                combined_tail,
+                max_abs_daily_return=cfg.data.max_abs_daily_return,
+                min_valid_history_days=1,
+            )
+            older = ohlcv[ohlcv["date"] < pd.Timestamp(start_dt) - timedelta(days=15)].copy()
+            ohlcv = (
+                pd.concat([older, clean_tail], ignore_index=True)
+                .sort_values(["code", "date"])
+                .drop_duplicates(subset=["code", "date"], keep="last")
+                .reset_index(drop=True)
+            )
+        else:
+            ohlcv = (
+                ohlcv.sort_values(["code", "date"])
+                .drop_duplicates(subset=["code", "date"], keep="last")
+                .reset_index(drop=True)
+            )
         save_dataframe(ohlcv, ohlcv_10y_path, index=False)
         logger.info("Updated OHLCV cache: %d rows, latest date=%s", len(ohlcv), ohlcv["date"].max().strftime("%Y-%m-%d"))
 

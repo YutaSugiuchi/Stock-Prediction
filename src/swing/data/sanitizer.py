@@ -126,3 +126,101 @@ def sanitize_benchmark_series(
             keep_mask[i] = True
             last_clean = val
     return s.iloc[keep_mask]
+
+
+def detect_unadjusted_split_anomalies(
+    ohlcv_df: pd.DataFrame,
+    as_of_date: str | pd.Timestamp | None = None,
+    *,
+    max_abs_daily_return: float = 0.30,
+    lookback_days: int = 25,
+) -> dict[str, dict[str, object]]:
+    """Causally detect tickers whose recent OHLCV window contains an implausible
+    single-day price jump (e.g. |ret_1d| > 30%, beyond TSE daily price limits),
+    typically caused by an unadjusted stock split or incremental cache mismatch.
+
+    Scanning the last `lookback_days` trading bars up to `as_of_date` ensures that
+    rolling 20-day indicators (SMA20, ATR14, RSI14) cannot be silently poisoned by
+    a persistent split step-change even if a single jump bar was previously dropped.
+    """
+    if ohlcv_df is None or ohlcv_df.empty:
+        return {}
+    if max_abs_daily_return is None or max_abs_daily_return <= 0:
+        return {}
+
+    df = ohlcv_df[["date", "code", "close"]].copy()
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    if getattr(df["date"].dt, "tz", None) is not None:
+        df["date"] = df["date"].dt.tz_localize(None)
+    df["date"] = df["date"].dt.normalize()
+    df["code"] = df["code"].astype(str).str.strip()
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["date", "code", "close"])
+    df = df[df["close"] > 0.0]
+    if df.empty:
+        return {}
+
+    if as_of_date is not None:
+        ref_ts = pd.Timestamp(as_of_date).normalize()
+        df = df[df["date"] <= ref_ts]
+    if df.empty:
+        return {}
+
+    # Restrict to the recent lookback_days + 1 unique trading dates for speed
+    unique_dates = np.sort(df["date"].unique())
+    if len(unique_dates) < 2:
+        return {}
+    cutoff_idx = max(0, len(unique_dates) - (int(lookback_days) + 1))
+    cutoff_date = pd.Timestamp(unique_dates[cutoff_idx])
+    recent = (
+        df[df["date"] >= cutoff_date]
+        .sort_values(["code", "date"])
+        .drop_duplicates(subset=["code", "date"], keep="last")
+    )
+    recent["prev_close"] = recent.groupby("code")["close"].shift(1)
+    recent["ret_1d"] = (recent["close"] / recent["prev_close"]) - 1.0
+
+    anomalies: dict[str, dict[str, object]] = {}
+    flagged = recent[recent["ret_1d"].abs() > float(max_abs_daily_return)]
+    if flagged.empty:
+        return anomalies
+
+    latest_close_map = recent.groupby("code")["close"].last().to_dict()
+    for code, grp in flagged.groupby("code"):
+        # Pick the most severe jump in the lookback window for reporting
+        worst_idx = grp["ret_1d"].abs().idxmax()
+        row = grp.loc[worst_idx]
+        jump_pct = round(float(row["ret_1d"]) * 100.0, 2)
+        anomalies[str(code)] = {
+            "code": str(code),
+            "jump_date": pd.Timestamp(row["date"]).strftime("%Y-%m-%d"),
+            "jump_pct": jump_pct,
+            "prev_close": round(float(row["prev_close"]), 1),
+            "jump_close": round(float(row["close"]), 1),
+            "latest_close": round(float(latest_close_map.get(code, row["close"])), 1),
+            "reason": "分割未反映/価格異常により除外",
+        }
+    return anomalies
+
+
+def quarantine_unadjusted_splits(
+    ohlcv_df: pd.DataFrame,
+    as_of_date: str | pd.Timestamp | None = None,
+    *,
+    max_abs_daily_return: float = 0.30,
+    lookback_days: int = 25,
+) -> tuple[pd.DataFrame, dict[str, dict[str, object]]]:
+    """Return `(filtered_ohlcv_df, anomalies_dict)` removing tickers with recent
+    unadjusted split / price-jump anomalies before feature calculation and inference.
+    """
+    anomalies = detect_unadjusted_split_anomalies(
+        ohlcv_df,
+        as_of_date=as_of_date,
+        max_abs_daily_return=max_abs_daily_return,
+        lookback_days=lookback_days,
+    )
+    if not anomalies:
+        return ohlcv_df, {}
+    bad_codes = set(anomalies.keys())
+    clean_df = ohlcv_df[~ohlcv_df["code"].astype(str).str.strip().isin(bad_codes)].copy()
+    return clean_df, anomalies

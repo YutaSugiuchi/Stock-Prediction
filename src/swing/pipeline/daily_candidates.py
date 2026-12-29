@@ -13,6 +13,7 @@ from src.swing.backtest.simulator import _compute_stop_and_target, compute_posit
 from src.swing.backtest.threshold import apply_causal_rolling_quantile_threshold
 from src.swing.config import AppConfig
 from src.swing.data.earnings import apply_earnings_and_volatility_filter
+from src.swing.data.sanitizer import detect_unadjusted_split_anomalies
 from src.swing.data.storage import cache_exists, load_dataframe, save_dataframe
 from src.swing.data.universe import apply_point_in_time_universe
 from src.swing.features.builder import build_features_and_targets, get_feature_columns
@@ -85,6 +86,104 @@ def compute_order_plan(
     }
 
 
+def filter_candidates_against_portfolio(
+    candidates: list[BuyCandidate],
+    open_positions: list[dict[str, Any]] | None,
+    *,
+    max_positions_per_sector: int | None = 1,
+    top_k: int = 5,
+) -> tuple[list[BuyCandidate], list[dict[str, Any]]]:
+    """Filter ranked Phase 1 buy candidates BEFORE Phase 2 (news/LLM Veto) by removing:
+    1. Stocks already held in `open_positions` (cannot double-buy),
+    2. Stocks whose TSE 33-sector already reached `max_positions_per_sector` in `open_positions`,
+    3. Duplicate sectors within the same day's actionable list beyond `max_positions_per_sector`.
+
+    Returns `(actionable_candidates_up_to_top_k, skipped_records)`.
+    """
+    held_codes: set[str] = set()
+    held_sector_counts: dict[str, int] = {}
+    for pos in open_positions or []:
+        code = str(pos.get("code") or "").strip()
+        if code:
+            held_codes.add(code)
+        sec = str(pos.get("sector33") or "").strip()
+        if sec and sec != "-":
+            held_sector_counts[sec] = held_sector_counts.get(sec, 0) + 1
+
+    actionable: list[BuyCandidate] = []
+    skipped: list[dict[str, Any]] = []
+    picked_sector_counts: dict[str, int] = {}
+    sec_cap = int(max_positions_per_sector) if max_positions_per_sector and max_positions_per_sector > 0 else None
+
+    for cand in candidates:
+        code = str(cand.code).strip()
+        sec = str(cand.sector33 or "").strip()
+
+        if code in held_codes:
+            skipped.append(
+                {
+                    "code": code,
+                    "name": cand.name,
+                    "sector33": sec or "-",
+                    "score": float(cand.score),
+                    "skip_category": "already_held",
+                    "skip_reason": "保有中",
+                }
+            )
+            continue
+
+        if sec_cap is not None and sec and sec != "-":
+            if held_sector_counts.get(sec, 0) >= sec_cap:
+                skipped.append(
+                    {
+                        "code": code,
+                        "name": cand.name,
+                        "sector33": sec,
+                        "score": float(cand.score),
+                        "skip_category": "sector_cap_held",
+                        "skip_reason": f"業種上限({sec}保有中)",
+                    }
+                )
+                continue
+            if picked_sector_counts.get(sec, 0) >= sec_cap:
+                skipped.append(
+                    {
+                        "code": code,
+                        "name": cand.name,
+                        "sector33": sec,
+                        "score": float(cand.score),
+                        "skip_category": "sector_cap_daily",
+                        "skip_reason": f"当日同業種上限({sec})",
+                    }
+                )
+                continue
+
+        if len(actionable) < int(top_k):
+            actionable.append(cand)
+            if sec and sec != "-":
+                picked_sector_counts[sec] = picked_sector_counts.get(sec, 0) + 1
+
+    return actionable, skipped
+
+
+def annotate_meta_with_portfolio_skips(
+    meta: dict[str, Any],
+    skipped_portfolio: list[dict[str, Any]],
+) -> None:
+    """Attach portfolio skip details to `meta` and annotate TOP10 / TOP3 rows for reporting."""
+    meta["skipped_portfolio_candidates"] = list(skipped_portfolio)
+    skip_map = {str(s["code"]): str(s["skip_reason"]) for s in skipped_portfolio}
+    if not skip_map:
+        return
+    for key in ("top_ranked_preview", "top_ranked_top10"):
+        for item in meta.get(key) or []:
+            c = str(item.get("code") or "")
+            if c in skip_map:
+                item["portfolio_skip_reason"] = skip_map[c]
+                if item.get("filter_status") == "合格":
+                    item["filter_status"] = f"合格({skip_map[c]})"
+
+
 def extract_daily_candidates(
     ohlcv_df: pd.DataFrame,
     bench_df: pd.DataFrame,
@@ -95,18 +194,58 @@ def extract_daily_candidates(
     as_of_date: pd.Timestamp | None = None,
     account_equity_jpy: float | None = None,
     preview_top_n: int | None = None,
+    open_positions: list[dict[str, Any]] | None = None,
+    return_all_passed: bool = False,
 ) -> tuple[list[BuyCandidate], pd.DataFrame, dict]:
     """Train the Phase 1 adopted model up to `as_of_date` (strictly causal) and extract
     top 3-5 buy candidates for the next trading day's open.
 
     - Uses 10y Expanding + Exponential Time-Decay (half-life 2.5y) + 10d excess return regression.
+    - Quarantines unadjusted stock-split / price-jump anomalies (>30% 1-day jump within recent 25d)
+      BEFORE feature calculation, inference, and dynamic-threshold OOS history updates.
     - Applies PIT liquidity/price universe, earnings/volatility blackout, overheat/crash filter,
       and causal 60-day rolling quantile threshold (`q=0.995`, floor `0.50`).
     - If `preview_top_n` is set, returns top-N eligible stocks even when none cross `q=0.995`
       (useful for end-to-end verification of Phase 2 on quiet days).
     """
-    pit = apply_point_in_time_universe(
+    # Pre-feature causal split/price-anomaly quarantine (before PIT, feature engineering, & inference)
+    raw_dates_ser = pd.to_datetime(ohlcv_df["date"], errors="coerce")
+    if getattr(raw_dates_ser.dt, "tz", None) is not None:
+        raw_dates_ser = raw_dates_ser.dt.tz_localize(None)
+    raw_dates = np.sort(raw_dates_ser.dropna().dt.normalize().unique())
+    if len(raw_dates) == 0:
+        raise RuntimeError("Empty market OHLCV data")
+    pre_target_date = pd.Timestamp(raw_dates[-1]) if as_of_date is None else pd.Timestamp(as_of_date).normalize()
+    if pre_target_date not in set(pd.to_datetime(raw_dates)):
+        valid_prior_raw = [pd.Timestamp(d) for d in raw_dates if pd.Timestamp(d) <= pre_target_date]
+        if not valid_prior_raw:
+            raise ValueError(f"No trading dates <= {pre_target_date}")
+        pre_target_date = valid_prior_raw[-1]
+
+    split_jump_limit = min(0.30, float(cfg.data.max_abs_daily_return))
+    split_anomalies = detect_unadjusted_split_anomalies(
         ohlcv_df,
+        as_of_date=pre_target_date,
+        max_abs_daily_return=split_jump_limit,
+        lookback_days=25,
+    )
+    quarantined_codes = set(split_anomalies.keys())
+    if quarantined_codes:
+        logger.warning(
+            "Quarantining %d ticker(s) before feature/inference due to suspected unadjusted split / >%.0f%% 1d jump: %s",
+            len(quarantined_codes),
+            split_jump_limit * 100.0,
+            ", ".join(
+                f"{c} ({split_anomalies[c]['jump_date']}: {split_anomalies[c]['jump_pct']:+.1f}%)"
+                for c in sorted(quarantined_codes)[:10]
+            ),
+        )
+        clean_ohlcv_df = ohlcv_df[~ohlcv_df["code"].astype(str).str.strip().isin(quarantined_codes)].copy()
+    else:
+        clean_ohlcv_df = ohlcv_df
+
+    pit = apply_point_in_time_universe(
+        clean_ohlcv_df,
         min_avg_turnover_jpy=cfg.data.min_avg_turnover_jpy,
         min_price_jpy=cfg.data.min_price_jpy,
         turnover_window_days=cfg.data.turnover_window_days,
@@ -203,6 +342,8 @@ def extract_daily_candidates(
 
     if hist_frames:
         hist_sub = pd.concat(hist_frames, ignore_index=True).drop_duplicates(subset=["date", "code"], keep="first")
+        if quarantined_codes:
+            hist_sub = hist_sub[~hist_sub["code"].astype(str).str.strip().isin(quarantined_codes)].copy()
     else:
         hist_sub = pd.DataFrame({"date": pd.Series(dtype="datetime64[ns]"), "code": pd.Series(dtype=str), "score": pd.Series(dtype=float)})
 
@@ -246,6 +387,10 @@ def extract_daily_candidates(
         .sort_values(["date", "code"])
         .reset_index(drop=True)
     )
+    if quarantined_codes:
+        recent_scores = recent_scores[
+            ~recent_scores["code"].astype(str).str.strip().isin(quarantined_codes)
+        ].reset_index(drop=True)
     recent_scores["date"] = pd.to_datetime(recent_scores["date"]).dt.tz_localize(None).dt.normalize().astype(recent_panel["date"].dtype)
 
     # Persist growing live OOS score history so future runs (including GitHub Actions cache)
@@ -254,6 +399,13 @@ def extract_daily_candidates(
         if cache_exists(live_oos_cache):
             prev_live = load_dataframe(live_oos_cache)
             prev_live["date"] = pd.to_datetime(prev_live["date"]).dt.tz_localize(None).dt.normalize()
+            if quarantined_codes:
+                prev_live = prev_live[
+                    ~(
+                        prev_live["code"].astype(str).str.strip().isin(quarantined_codes)
+                        & (prev_live["date"] >= score_window_start)
+                    )
+                ]
             to_store = (
                 pd.concat([prev_live[["date", "code", "score"]], recent_scores], ignore_index=True)
                 .drop_duplicates(subset=["date", "code"], keep="last")
@@ -366,7 +518,7 @@ def extract_daily_candidates(
         return df_in.loc[picked_idx]
 
     if len(passed) > 0:
-        chosen = _select_diversified(passed, top_k)
+        chosen = passed if (return_all_passed or open_positions is not None) else _select_diversified(passed, top_k)
         selection_mode = "strict_threshold"
     elif preview_top_n is not None and preview_top_n > 0:
         chosen = _select_diversified(eligible, int(preview_top_n))
@@ -662,6 +814,20 @@ def extract_daily_candidates(
         "sector_bottom3": sector_bottom3,
     }
 
+    # Enrich quarantined split-anomaly tickers with JPX names/sectors for reporting
+    quarantined_split_tickers: list[dict[str, Any]] = []
+    if split_anomalies:
+        jm_lookup: dict[str, tuple[str, str]] = {}
+        if jpx_master_df is not None and not jpx_master_df.empty:
+            for r_j in jpx_master_df[["code", "name", "sector33"]].itertuples(index=False):
+                jm_lookup[str(r_j.code)] = (str(r_j.name or r_j.code), str(r_j.sector33 or "-"))
+        for c_q in sorted(split_anomalies.keys()):
+            info = dict(split_anomalies[c_q])
+            nm, sec = jm_lookup.get(c_q, (c_q, "-"))
+            info["name"] = nm
+            info["sector33"] = sec
+            quarantined_split_tickers.append(info)
+
     meta = {
         "signal_date": target_date.strftime("%Y-%m-%d"),
         "universe_count": int(today_full["in_universe"].sum()),
@@ -678,5 +844,15 @@ def extract_daily_candidates(
         "top_ranked_top10": top_ranked_top10,
         "score_distribution": score_distribution,
         "market_snapshot": market_snapshot,
+        "quarantined_split_tickers": quarantined_split_tickers,
+        "skipped_portfolio_candidates": [],
     }
+    if open_positions is not None and not return_all_passed and candidates:
+        candidates, skipped_pf = filter_candidates_against_portfolio(
+            candidates,
+            open_positions,
+            max_positions_per_sector=sec_cap,
+            top_k=top_k,
+        )
+        annotate_meta_with_portfolio_skips(meta, skipped_pf)
     return candidates, panel_upto, meta

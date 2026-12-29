@@ -21,7 +21,11 @@ from src.swing.notify.discord import send_discord_candidate
 from src.swing.paper_trade.account import PaperAccountLedger
 from src.swing.paper_trade.report import send_daily_paper_report
 from src.swing.paper_trade.updater import load_cached_10y_data, update_incremental_market_data
-from src.swing.pipeline.daily_candidates import extract_daily_candidates
+from src.swing.pipeline.daily_candidates import (
+    annotate_meta_with_portfolio_skips,
+    extract_daily_candidates,
+    filter_candidates_against_portfolio,
+)
 from src.swing.veto.llm_veto import evaluate_candidate_veto
 from src.swing.veto.news_fetcher import fetch_company_intel, fetch_jpx_upcoming_earnings_map
 
@@ -87,8 +91,10 @@ def main() -> None:
         current_equity = ledger.get_current_equity()
 
         # 2) Extract Phase 1 candidates & full feature panel (which includes causal atr_14)
+        # Return all threshold-passing candidates so we can filter out held positions & held sectors
+        # AFTER today's exits/fills without wasting top_k slots.
         as_of_ts = pd.Timestamp(args.as_of_date) if args.as_of_date else None
-        candidates, panel_upto, meta = extract_daily_candidates(
+        raw_candidates, panel_upto, meta = extract_daily_candidates(
             ohlcv_df=ohlcv_10y,
             bench_df=bench_10y,
             earnings_df=hist_earnings,
@@ -96,6 +102,7 @@ def main() -> None:
             cfg=cfg,
             as_of_date=as_of_ts,
             account_equity_jpy=current_equity,
+            return_all_passed=True,
         )
         today_str = meta["signal_date"]
         today_ts = pd.Timestamp(today_str)
@@ -105,6 +112,12 @@ def main() -> None:
         daily_bars: dict[str, dict] = {}
         for row in today_panel[["code", "open", "high", "low", "close", "atr_14"]].to_dict(orient="records"):
             daily_bars[str(row["code"])] = row
+        # Fallback to raw OHLCV for any already-held position that may have been quarantined from inference
+        raw_today = ohlcv_10y[pd.to_datetime(ohlcv_10y["date"]).dt.normalize() == today_ts]
+        for row in raw_today[["code", "open", "high", "low", "close"]].to_dict(orient="records"):
+            c_str = str(row["code"])
+            if c_str not in daily_bars:
+                daily_bars[c_str] = {**row, "atr_14": float(row["close"]) * 0.03}
 
         # 3) Update virtual paper account for TODAY (fills previous pending orders at today's open + checks exits)
         day_summary = ledger.process_trading_day(
@@ -137,7 +150,25 @@ def main() -> None:
         # Re-size candidate recommendations against the freshly updated end-of-day equity
         updated_equity = day_summary.equity_jpy
 
-        # 4) Run Phase 2 TDnet/News + LLM Hard Veto on TODAY's top candidates -> notify & queue for NEXT open
+        # Step 2 pre-Phase-2 filter: exclude already-held stocks & held-sector stocks before LLM review
+        candidates, skipped_portfolio = filter_candidates_against_portfolio(
+            raw_candidates,
+            day_summary.open_positions,
+            max_positions_per_sector=cfg.portfolio.max_positions_per_sector,
+            top_k=cfg.portfolio.top_k_candidates_per_day,
+        )
+        annotate_meta_with_portfolio_skips(meta, skipped_portfolio)
+        for sk in skipped_portfolio:
+            logger.info(
+                "  [PORTFOLIO SKIP] %s (%s) [%s] score=%.4f: %s",
+                sk["name"],
+                sk["code"],
+                sk["sector33"],
+                sk["score"],
+                sk["skip_reason"],
+            )
+
+        # 4) Run Phase 2 TDnet/News + LLM Hard Veto on TODAY's actionable top candidates -> notify & queue for NEXT open
         run_dir = Path(cfg.phase2.output_dir) / today_str
         run_dir.mkdir(parents=True, exist_ok=True)
         passed_for_queue: list[dict] = []
